@@ -2348,7 +2348,7 @@ export function apply(ctx, config) {
    * @returns 是否真的发出去了（仅供日志与测试使用，不影响审批结果）。
    */
   const notifyRelayFailure = async (context) => {
-    const { agent, parent, toolName, childId, signal, detail } = context
+    const { agent, parent, toolName, childId, signal, detail, terminal, terminalReason } = context
 
     if (config?.notifyOnRelayFailure === false) {
       noteNotify('SKIPPED', 'disabled-by-config')
@@ -2380,18 +2380,31 @@ export function apply(ctx, config) {
       return false
     }
 
+    // 终局通知与开始通知共用同一段结构：只替换「等待还在继续」的那几句，
+    // 其余逐字相同，避免两个时机看到不同格式的文案。
+    const terminalHint = terminalReason === 'attempts-exhausted'
+      ? 'the retry limit was reached'
+      : 'the wait window elapsed'
     const text = [
-      'Multitask approval gate — a decision from you is waiting.',
+      terminal === true
+        ? 'Multitask approval gate — the wait for an open turn in this conversation has ended.'
+        : 'Multitask approval gate — a decision from you is waiting.',
       '',
       `A delegated Subagent (${String(childId).slice(0, 8)}) asked to run "${toolName}", and that request could not be shown in this conversation's composer: the turn that made it is not open right now.`,
       '',
-      'This same message wakes this conversation up. The request is parked, not dropped: it is retried here as soon as a turn opens in this conversation, so an approval card can still appear here — answer it in this conversation if it does.',
+      terminal === true
+        ? `No turn stayed open long enough (${terminalHint}), so no approval card can appear in this conversation now.`
+        : 'This same message wakes this conversation up. The request is parked, not dropped: it is retried here as soon as a turn opens in this conversation, so an approval card can still appear here — answer it in this conversation if it does.',
       '',
-      'If no card appears here, the request falls back into that Subagent\'s own session:',
+      terminal === true
+        ? 'The request has fallen back into that Subagent\'s own session:'
+        : 'If no card appears here, the request falls back into that Subagent\'s own session:',
       '',
       `  ${childId}`,
       '',
-      'To decide in that case, open that Subagent\'s session (the Subagents list in this session header, or the id above). The approval prompt with "Allow once" / "Reject" appears there only once the gate stops waiting for a turn here.',
+      terminal === true
+        ? 'Open that Subagent\'s session (the Subagents list in this session header, or the id above) and answer the "Allow once" / "Reject" prompt there — that is the only way to release the call now.'
+        : 'To decide in that case, open that Subagent\'s session (the Subagents list in this session header, or the id above). The approval prompt with "Allow once" / "Reject" appears there only once the gate stops waiting for a turn here.',
       '',
       'What it wants to run:',
       `${detail ?? '(no detail supplied by the asker)'}`,
@@ -2405,7 +2418,7 @@ export function apply(ctx, config) {
         // 沿用原子请求的 signal 是刻意的：那次请求被取消时，这条通知也失去意义。
         ...signal === undefined ? { signal: new AbortController().signal } : { signal },
       })
-      noteNotify('SENT', undefined, `the user was told to open "${String(childId)}" and decide there (this notification is NOT an approval)`)
+      noteNotify('SENT', terminal === true ? 'terminal' : undefined, `the user was told to open "${String(childId)}" and decide there (this notification is NOT an approval)`)
       return true
     } catch (error) {
       // 发不出去不改变任何结果：审批仍然退回原路径（fail-closed）。
@@ -2625,7 +2638,8 @@ export function apply(ctx, config) {
      * ── 为什么还要一个 5 秒的兜底重读 ────────────────────────────────────────────
      *
      * 见 `RELAY_TURN_RECHECK_MS`：覆盖「事件没能送到」的部署。它是**兜底**，不是主机制 ——
-     * 正常情况下这个 promise 在 `turn/start` 的同一个同步栈里就 resolve。
+     * 正常情况下这个 promise 在 `turn/start` 的同一个同步栈里就 resolve；若事件比
+     * 会话日志先到一拍，则在下一个宏任务立即 resolve，不会退回到 5 秒周期。
      *
      * ── 收尾 ────────────────────────────────────────────────────────────────────
      *
@@ -2655,15 +2669,22 @@ export function apply(ctx, config) {
       }
 
       // ① 主信号：父会话追加 `turn/start`。
+      let wakePending = false
       try {
         const disposer = ctx.on('session/event', (changed, event) => {
           if (event?.type !== 'turn/start') return
-          if (changed === session) {
+          if (changed !== session && !(sessionId !== undefined && changed?.id === sessionId)) return
+          // 事件驱动优先：命中即唤醒，不等 `RELAY_TURN_RECHECK_MS` 那个兜底周期。
+          // 事件可能比会话日志先到一拍；先读一次日志，读不到就把唤醒放到下一个
+          // 宏任务（仍以事件为准，不把它误判成「回合又关了」而空等下一回合）。
+          if (openTurnStateOf(session) === true || typeof setTimeout !== 'function') {
             finish('turn-start')
             return
           }
-          // `session` 对象身份对不上时按 id 兜一次（两个替身指向同一会话的情形）。
-          if (sessionId !== undefined && changed?.id === sessionId) finish('turn-start')
+          if (wakePending) return
+          wakePending = true
+          const confirmWake = setTimeout(() => finish('turn-start'), 0)
+          addCleanup(() => clearTimeout(confirmWake))
         }, { global: true })
         if (typeof disposer === 'function') addCleanup(disposer)
       } catch (error) {
@@ -2878,7 +2899,7 @@ export function apply(ctx, config) {
      * @returns 重试成功时的用户决定；没有等待、或等不到时为 undefined。
      */
     const retryRelayAfterWake = async (context) => {
-      const { error, parent: root, agent, toolName: name, childId: id, original: why, request: source, notice } = context
+      const { error, parent: root, agent, toolName: name, childId: id, original: why, request: source, notice, sendTerminalNotice } = context
 
       if (relayRetryWindowMs <= 0) {
         noteRetry('SKIPPED', 'disabled-by-config')
@@ -2918,13 +2939,31 @@ export function apply(ctx, config) {
       const parentSessionId = typeof parentSession?.id === 'string' ? parentSession.id : undefined
       const deadlineAt = Date.now() + relayRetryWindowMs
       let attempts = 0
+      /** 「回合又关了」的连续次数——只记日志，不消耗 `attempts`（本修复的核心）。 */
+      let closedAgain = 0
       /** 本轮是否已经有「回合开着」的证据。没有就先挂起等信号。 */
       let turnOpen = initial === true
+
+      // park 因窗口 / 次数耗尽而终止时补发一条终局通知：复用开始通知的同一条
+      // `subagents.sendMessage` 通道（由调用方注入），并用同一个送达上限封顶。
+      // 它只指路、不参与审批决定，发不出去也不改变任何返回值。
+      const deliverTerminalNotice = async (reason, detail) => {
+        if (typeof sendTerminalNotice !== 'function') return
+        try {
+          await withTimeout(
+            Promise.resolve(sendTerminalNotice(reason, detail)),
+            NOTIFY_ACK_TIMEOUT_MS,
+            undefined,
+          )
+        } catch {
+          // 同上：通知失败不改变回落行为。
+        }
+      }
 
       if (turnOpen !== true) {
         noteRetry(
           'PARK-ENTER',
-          undefined,
+          'parked-until-turn',
           `the relay is parked until this conversation opens a turn (up to ${relayRetryWindowMs}ms, at most ${relayRetryMaxAttempts} attempts); the child call stays blocked meanwhile`,
         )
       }
@@ -2982,6 +3021,7 @@ export function apply(ctx, config) {
             if (waited.kind === 'deadline') {
               noteRetry('FAILED', 'window-elapsed', `this conversation did not open a turn within ${relayRetryWindowMs}ms`)
               noteRetry('PARK-EXIT', 'timeout', `attempts=${attempts}`)
+              await deliverTerminalNotice('window-elapsed', `no turn opened within ${relayRetryWindowMs}ms`)
               return undefined
             }
 
@@ -2993,12 +3033,16 @@ export function apply(ctx, config) {
               return undefined
             }
             if (observed !== true) {
-              noteRetry('PARK-EXIT', 'turn-closed-again', `attempts=${attempts}`)
+              // 「回合又关了」根本没有走到 `approval.request()`，不能消耗次数额度：
+              // 否则父会话频繁开合会把 20 次预算在用户回来之前耗光（本次修复的核心）。
+              closedAgain += 1
+              noteRetry('PARK-EXIT', 'turn-closed-again', `attempts=${attempts} closedAgain=${closedAgain} (no attempt consumed)`)
               if (Date.now() >= deadlineAt) {
-                noteRetry('FAILED', 'window-elapsed', `this conversation did not keep a turn open within ${relayRetryWindowMs}ms`)
+                noteRetry('FAILED', 'window-elapsed', `this conversation did not keep a turn open within ${relayRetryWindowMs}ms (attempts=${attempts}, closedAgain=${closedAgain})`)
+                await deliverTerminalNotice('window-elapsed', `no turn stayed open within ${relayRetryWindowMs}ms`)
                 return undefined
               }
-              noteRetry('PARK-ENTER', undefined, 'the turn had already closed again; parking for the next one')
+              noteRetry('PARK-ENTER', 'turn-closed-again', 'the turn had already closed again; parking for the next one (attempt budget unchanged)')
               continue
             }
           }
@@ -3008,9 +3052,11 @@ export function apply(ctx, config) {
           if (attempts >= relayRetryMaxAttempts) {
             noteRetry('FAILED', 'attempts-exhausted', `gave up after ${attempts} attempts within ${relayRetryWindowMs}ms`)
             noteRetry('PARK-EXIT', 'attempts-exhausted', `attempts=${attempts}`)
+            await deliverTerminalNotice('attempts-exhausted', `${attempts} real attempts made within ${relayRetryWindowMs}ms`)
             return undefined
           }
           attempts += 1
+          closedAgain = 0
 
           // ── 重试转呈（载荷与原次**逐字相同**：用户看到的卡不该因重试而变样）─────────
           const approval = ctx.get('approval')
@@ -3056,7 +3102,13 @@ export function apply(ctx, config) {
           // 又是「缺打开回合」：回合在验过之后、请求之前关掉了。挂起再来一次。
           // ⚠️ 这一类重试**不可能**产生第二张卡：上游那条守卫在 `append('approval/asked')` 之前。
           if (failureMessage.includes(OPEN_TURN_REQUIRED_HINT)) {
-            noteRetry('PARK-ENTER', undefined, 'the retry hit the same turn-boundary guard again; parking for the next turn')
+            // 复查与真实请求之间的竞态：回合在验过之后、发请求之前又关了。
+            // 上游守卫在 `append('approval/asked')` 之前，这一次根本没被受理，
+            // 所以把刚才那次 `attempts += 1` **退还** —— 否则它同样会白白耗光预算。
+            attempts -= 1
+            closedAgain += 1
+            noteRetry('PARK-EXIT', 'turn-closed-again-at-request', `attempts=${attempts} closedAgain=${closedAgain} (attempt refunded; budget preserved)`)
+            noteRetry('PARK-ENTER', 'race-guard', 'the retry hit the same turn-boundary guard again; parking for the next turn')
             continue
           }
           noteRetry('PARK-EXIT', 'retry-threw', `attempts=${attempts}`)
@@ -3171,14 +3223,17 @@ export function apply(ctx, config) {
           // 所以：通知在 await 之前**启动**（不等它，一次 RTT 都不欠），
           // 而返回值仍然是下游的结果 —— 通知绝不参与审批决定。
           if (relayAttempted) {
-            const notice = notifyRelayFailure({
+            // 开始通知与终局通知共用同一组参数：终局那条只是把 `terminal` 打开，
+            // 发送通道、直接父会话判定与文案格式都走 `notifyRelayFailure` 原路径。
+            const relayNoticeContext = {
               agent,
               parent,
               toolName,
               childId,
               signal: request?.signal,
               detail: original,
-            })
+            }
+            const notice = notifyRelayFailure(relayNoticeContext)
 
             // ── 挂起这次转呈，等父会话的下一个打开回合（本次修复）─────────────────
             //
@@ -3214,6 +3269,11 @@ export function apply(ctx, config) {
               original,
               request,
               notice,
+              sendTerminalNotice: (reason) => notifyRelayFailure({
+                ...relayNoticeContext,
+                terminal: true,
+                terminalReason: reason,
+              }),
             })
             if (retried !== undefined) return retried
           }
