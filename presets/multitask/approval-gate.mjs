@@ -928,6 +928,84 @@ export function isReadOnlyCommand(command) {
 }
 
 /**
+ * 「系统路径写入」里可确认无害的写法：重定向目标**精确等于** `/dev/null`。
+ *
+ * ── 为什么需要这一档 ─────────────────────────────────────────────────────────
+ * `system-path-write` 的正则用 `>>?\s*` 判定写意图，于是 `ls x 2>/dev/null` 被读成
+ * 「往 `/dev/` 写」。它把 fd 前缀 `2` 与真正的目标 `null` 都忽略了 —— 这是一次误报，
+ * 而且是最常见的一种（屏蔽 stderr）。本函数只在**目标可被无歧义规范化为 /dev/null**
+ * 时把这类命中从这一类模式里摘掉；其它检测器（尤其 rm-recursive-force /
+ * judgeShellDeletionTargets）完全不受影响。
+ *
+ * ── 边界（fail-closed：拿不准就继续拦）───────────────────────────────────────
+ *   · 只认 shell **重定向**命中（命中文本以 `>` / `>>` 开头）；cmdlet 写操作不豁免；
+ *   · 只认裸 `/dev/null` 或整体单/双引号包裹的 `'/dev/null'` / `"/dev/null"`；
+ *     变量、转义、`.` / `..`、路径拼接、嵌套引号一律不认；
+ *   · 引号里的 `>` 是数据不是重定向 ⇒ 不认；目标后面不是空白/语句分隔符 ⇒ 不认
+ *     （防止 `>/dev/null` 其实是更长路径或子 shell 的一部分）；
+ *   · 命令里**还有**任何其它系统路径残留（如 `cp a /dev/disk0`、
+ *     `truncate /etc/hosts >/dev/null`）⇒ 不认 —— 不让一次无害重定向替别的写操作背书；
+ *   · 所有命中都必须合格，只要有一条不合格就整条命令继续拦。
+ *
+ * @param command - 整条命令文本。
+ * @param re - `system-path-write` 的正则（调用方传入，保持模式表为唯一来源）。
+ * @returns 所有命中都确属 /dev/null 重定向时为 true。
+ */
+const SYSTEM_PATH_TOKEN = /\/(?:etc|usr|bin|sbin|boot|dev|proc|sys)\/|[a-z]:[\\/](?:Windows|Program Files(?: \(x86\))?|ProgramData)\b/i
+
+function onlyDevNullRedirectHits(command, re) {
+  if (typeof command !== 'string' || !(re instanceof RegExp)) return false
+  const scan = new RegExp(re.source, re.flags.includes('g') ? re.flags : `${re.flags}g`)
+  const residue = command.split('')
+  let hits = 0
+  for (let match = scan.exec(command); match !== null; match = scan.exec(command)) {
+    if (match[0] === '') {
+      scan.lastIndex += 1
+      continue
+    }
+    hits += 1
+    const operator = /^(>>?)/.exec(match[0])
+    // 文本以 cmdlet 开头 ⇒ 是 PowerShell 写操作，不是重定向。
+    if (!operator) return false
+    // 引号里的 `>` 只是数据（e.g. echo 'x >/dev/null'）。
+    let quote
+    for (let i = 0; i < match.index; i += 1) {
+      const ch = command[i]
+      if (quote === undefined) {
+        if (ch === "'" || ch === '"') quote = ch
+      } else if (ch === quote) {
+        quote = undefined
+      }
+    }
+    if (quote !== undefined) return false
+    let i = match.index + operator[1].length
+    while (command[i] === ' ' || command[i] === '\t') i += 1
+    // `>&/dev/null` 是 bash/zsh 的 `>&word` 变体，目标仍是紧随其后的 token。
+    if (command[i] === '&') i += 1
+    let target
+    if (command[i] === "'" || command[i] === '"') {
+      const quoteChar = command[i]
+      const end = command.indexOf(quoteChar, i + 1)
+      if (end < 0) return false
+      target = command.slice(i + 1, end)
+      i = end + 1
+    } else {
+      const token = /^[^ \t\r\n;|&<>'"`$\\{}()]+/.exec(command.slice(i))
+      if (!token) return false
+      target = token[0]
+      i += token[0].length
+    }
+    if (target !== '/dev/null') return false
+    // 目标必须紧跟明确的终止符，否则是拼接/变量/子 shell，fail-closed。
+    if (i < command.length && !/[\s;|&\r\n]/.test(command[i])) return false
+    // 抹掉这处无害重定向，稍后检查命令里是否还残留别的系统路径。
+    for (let k = match.index; k < match.index + match[0].length; k += 1) residue[k] = ' '
+  }
+  if (hits === 0 || SYSTEM_PATH_TOKEN.test(residue.join(''))) return false
+  return true
+}
+
+/**
  * 对一条 shell 命令做确定性危险判定。
  *
  * 纯函数、无副作用、不抛错 —— 这样可以脱离 DSH 运行时被测试与复用。
@@ -958,6 +1036,9 @@ export function classifyShellCommand(command, danger = DANGER_PATTERNS, safe = S
     try {
       // 只读命令不再受**内置**模式约束（第一层）。
       if (readOnly && BUILTIN_PATTERN_IDS.has(id)) continue
+      // 唯一的窄豁免：system-path-write 的所有命中都是「重定向到 /dev/null」。
+      // 其余模式、其余目标、一切解析不确定的形态都走原来的判定（fail-closed）。
+      if (id === 'system-path-write' && onlyDevNullRedirectHits(command, re)) continue
       if (!TEXTUAL_PATTERN_IDS.has(id)) {
         if (re.test(command)) return id
         continue
