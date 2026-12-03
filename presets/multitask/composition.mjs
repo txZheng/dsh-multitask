@@ -502,6 +502,7 @@ Return a concise, factual result to the coordinator:
 - anything that failed, was blocked, or was refused — with the raw error text;
 - anything you could not determine, stated plainly rather than guessed;
 - any decision that is the coordinator's or the user's to make.
+- **Before you end, send this complete report to the coordinator with the \`send_message\` tool** — what you did, your conclusions, and anything left unfinished. **Never leave the final report only in your closing message:** once you have sent any message before finishing (for example the Multitask approval-gate wake-up notice sent under your name), the completion notice omits your closing text, so a report that exists only there is lost.
 
 Write in the user's language.`
 
@@ -640,6 +641,7 @@ Return a concise, factual result to the coordinator:
 - anything that failed, was blocked, or was refused — with the raw error text;
 - anything you could not determine, stated plainly rather than guessed;
 - any decision that is the coordinator's or the user's to make.
+- **Before you end, send this complete report to the coordinator with the \`send_message\` tool** — what you did, your conclusions, and anything left unfinished. **Never leave the final report only in your closing message:** once you have sent any message before finishing (for example the Multitask approval-gate wake-up notice sent under your name), the completion notice omits your closing text, so a report that exists only there is lost.
 
 Write in the user's language.`
 
@@ -814,6 +816,7 @@ Return a concise, factual result to the coordinator:
 - anything that failed, was blocked, or was refused — with the raw error text;
 - anything you could not determine, stated plainly rather than guessed;
 - any decision that is the coordinator's or the user's to make.
+- **Before you end, send this complete report to the coordinator with the \`send_message\` tool** — what you did, your conclusions, and anything left unfinished. **Never leave the final report only in your closing message:** once you have sent any message before finishing (for example the Multitask approval-gate wake-up notice sent under your name), the completion notice omits your closing text, so a report that exists only there is lost.
 
 Write in the user's language.`
 
@@ -887,6 +890,7 @@ Return a concise, factual result to the coordinator:
 - anything that failed, was blocked, or was refused — with the raw error text;
 - anything you could not determine, stated plainly rather than guessed;
 - any decision that is the coordinator's or the user's to make.
+- **Before you end, send this complete report to the coordinator with the \`send_message\` tool** — what you did, your conclusions, and anything left unfinished. **Never leave the final report only in your closing message:** once you have sent any message before finishing (for example the Multitask approval-gate wake-up notice sent under your name), the completion notice omits your closing text, so a report that exists only there is lost.
 
 Write in the user's language.`
 

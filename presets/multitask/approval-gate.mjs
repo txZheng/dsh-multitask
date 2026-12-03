@@ -525,7 +525,7 @@ const DEFAULT_RELAY_RETRY_MAX_ATTEMPTS = 20
  * 二选一即返回），5 秒一次的成本可以忽略；而每次重试都会真的向用户抛一张卡，
  * 所以「多久**尝试**一次」由回合状态决定，不由这个周期决定。
  */
-const RELAY_TURN_RECHECK_MS = 5000
+const RELAY_TURN_RECHECK_MS = 300
 
 /**
  * 等「通知是否送达」的上限（毫秒）。
@@ -2743,6 +2743,28 @@ export function apply(ctx, config) {
       // 这个周期句柄不该让宿主进程多活：真正封顶的是 ④ 那个定时器。
       if (typeof recheck?.unref === 'function') recheck.unref()
       addCleanup(() => clearInterval(recheck))
+
+      // ⑥ 注册后的**立即补读**：闭合「唤醒先于监听器注册」的竞态。
+      //
+      // 上游 `retryRelayAfterWake` 在 2917 行读完 `initial` 之后，还要 `await` 通知
+      // 送达（2927-2935，上限 NOTIFY_ACK_TIMEOUT_MS），然后才第一次走进本函数注册
+      // 监听器。而那条通知**本身就是唤醒** —— relay 消息落地、父会话 `turn/start`
+      // 追加，很可能正落在这一段 await 窗口里；此时事件无人接听，只能等 ⑤ 的
+      // 5 秒周期来救。而协调者往往几秒就回复完并关闭回合，3029 行的复查就会判成
+      // `turn-closed-again`，一次真实请求都不做 —— 这正是「审批卡要等用户手动
+      // 输入消息才弹」的主要成因。
+      //
+      // 所以在**全部清理动作注册完毕之后**（②③④⑤ 的 addCleanup 都已就位）立刻
+      // 补读一次：回合已开就按事件驱动同款语义 `finish('turn-start')`。
+      // ⚠️ 不能把补读紧跟在 ① 后面：提前 finish 会跳过后面几节的 addCleanup，
+      // 留下永远无人清理的 abort/disposed 监听与 deadline 定时器。
+      // `settled` 保护保证幂等；`finish` 的清理流程照常执行。补读命中时 3008 行
+      // 还会照常补一条 `PARK-WAKE turn-start`，两条日志并存不是重复计数。
+      if (openTurnStateOf(session) === true) {
+        noteRetry('PARK-WAKE', 'immediate-reread')
+        finish('turn-start')
+        return
+      }
     })
 
 
@@ -3026,24 +3048,38 @@ export function apply(ctx, config) {
             }
 
             // 醒来之后**再验一次**：`turn/start` 之后回合同样可能已经关了。
-            const observed = openTurnStateOf(parentSession)
-            if (observed === undefined) {
-              noteRetry('SKIPPED', 'turn-state-unreadable')
-              noteRetry('PARK-EXIT', 'unreadable', `attempts=${attempts}`)
-              return undefined
-            }
-            if (observed !== true) {
-              // 「回合又关了」根本没有走到 `approval.request()`，不能消耗次数额度：
-              // 否则父会话频繁开合会把 20 次预算在用户回来之前耗光（本次修复的核心）。
-              closedAgain += 1
-              noteRetry('PARK-EXIT', 'turn-closed-again', `attempts=${attempts} closedAgain=${closedAgain} (no attempt consumed)`)
-              if (Date.now() >= deadlineAt) {
-                noteRetry('FAILED', 'window-elapsed', `this conversation did not keep a turn open within ${relayRetryWindowMs}ms (attempts=${attempts}, closedAgain=${closedAgain})`)
-                await deliverTerminalNotice('window-elapsed', `no turn stayed open within ${relayRetryWindowMs}ms`)
+            // ⚠️ 只对**轮询兜底**唤醒（`recheck`）做这次复查：轮询读到「开着」与现在
+            // 之间隔了整个周期，复查有实际价值。而 `turn-start` 是事件驱动唤醒，
+            // 事件本身（或 ⑥ 的立即补读）就是「回合此刻开着」的权威证据；过去对它
+            // 也做这次复查，反而把「协调者秒回、回合已关」的正常情形误判成
+            // `turn-closed-again` 而永不重放 —— 这正是「审批卡必须等用户输入消息
+            // 才弹」的主因。
+            //
+            // 跳过复查后的残余竞态（唤醒之后、发请求之前回合又关了）由下面的
+            // `approval.request()` 兜住：上游守卫在 `append('approval/asked')` **之前**
+            // 抛错（见 3103 行注释），不可能产生第二张卡；3104 行的 race-guard 会
+            // 退还刚才消耗的次数并重新 park —— 行为等同旧的 `turn-closed-again`
+            // 路径，只是多两条 FAILED/race-guard 日志。
+            if (waited.kind !== 'turn-start') {
+              const observed = openTurnStateOf(parentSession)
+              if (observed === undefined) {
+                noteRetry('SKIPPED', 'turn-state-unreadable')
+                noteRetry('PARK-EXIT', 'unreadable', `attempts=${attempts}`)
                 return undefined
               }
-              noteRetry('PARK-ENTER', 'turn-closed-again', 'the turn had already closed again; parking for the next one (attempt budget unchanged)')
-              continue
+              if (observed !== true) {
+                // 「回合又关了」根本没有走到 `approval.request()`，不能消耗次数额度：
+                // 否则父会话频繁开合会把 20 次预算在用户回来之前耗光（本次修复的核心）。
+                closedAgain += 1
+                noteRetry('PARK-EXIT', 'turn-closed-again', `attempts=${attempts} closedAgain=${closedAgain} (no attempt consumed)`)
+                if (Date.now() >= deadlineAt) {
+                  noteRetry('FAILED', 'window-elapsed', `this conversation did not keep a turn open within ${relayRetryWindowMs}ms (attempts=${attempts}, closedAgain=${closedAgain})`)
+                  await deliverTerminalNotice('window-elapsed', `no turn stayed open within ${relayRetryWindowMs}ms`)
+                  return undefined
+                }
+                noteRetry('PARK-ENTER', 'turn-closed-again', 'the turn had already closed again; parking for the next one (attempt budget unchanged)')
+                continue
+              }
             }
           }
           turnOpen = false
