@@ -52,6 +52,8 @@ node docs/test/approval-wait-registry.mjs
 node docs/test/approval-gate-rules.mjs
 node docs/test/approval-gate-integration.mjs
 node docs/test/approval-relay-wait.mjs
+node docs/test/approval-session-sim.mjs
+node docs/test/e2e-approval-smoke.mjs   # 真实 DSH SDK 审批 E2E；需本机 DSH CLI（见脚本头注释）
 node docs/test/worker-guard.mjs
 node docs/test/minimal-guard-catalog.mjs
 node docs/test/preset-dispatch.mjs

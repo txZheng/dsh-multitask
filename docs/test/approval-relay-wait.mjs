@@ -219,7 +219,7 @@ function fakeSubagents() {
  *
  * @returns 场景部件。
  */
-function scene() {
+function scene(options = {}) {
   const parentSession = fakeSession({ id: 'parent-1', cwd: 'H:\\proj' })
   const childSession = fakeSession({
     id: 'child-1',
@@ -239,7 +239,12 @@ function scene() {
     agents: { get: (id) => (id === 'parent-1' ? parent : undefined) },
     subagents: subs,
   }
-  return { parent, child, parentSession, childSession, approvals, subs, services }
+  return {
+    parent, child, parentSession, childSession, approvals, subs, services,
+    // true = 每次开回合都派消息；数字 = 只在第 N 次开回合时派（W3 需要第一次不派、第二次派）。
+    messageOnWake: options.messageOnWake ?? false,
+    wakeCount: 0,
+  }
 }
 
 /**
@@ -248,8 +253,8 @@ function scene() {
  * @param config - 传给 `apply` 的配置。
  * @returns 场景 + `{ relay, handlers, logs }`。
  */
-function setup(config) {
-  const parts = scene()
+function setup(config, options = {}) {
+  const parts = scene(options)
   const { ctx, handlers, logs } = fakeCtx({ services: parts.services })
   apply(ctx, config)
   const entry = handlers.find((h) => h.event === 'approval/request')
@@ -284,6 +289,17 @@ function startRelay(relay, request) {
 function openParentTurn(parts) {
   pushEvent(parts.parentSession, 'turn/start')
   dispatch(parts.handlers, 'session/event', parts.parentSession, { type: 'turn/start' })
+  parts.wakeCount += 1
+  // 场景驱动（沿用 integration 的 messageOnWake 模式）：协调者的分析文本是回合打开之后
+  // 才产生的，放到下一个宏任务派发，确保「等协调者开口」闸的监听器已注册。
+  if (parts.messageOnWake === true || parts.messageOnWake === parts.wakeCount) {
+    setTimeout(() => {
+      dispatch(parts.handlers, 'session/event', parts.parentSession, {
+        type: 'assistant/message',
+        data: { turn: 1, step: 1 },
+      })
+    }, 0)
+  }
 }
 
 /** 让父会话的回合结束（只写日志：回合结束不派任何需要本模块监听的事件）。 */
@@ -297,7 +313,8 @@ console.log('===== dsh-multitask 审批转呈「挂起等下一个 open turn」�
 console.log('\n--- 1. 挂起：转呈失败后保留请求，等父会话的下一个 open turn ---')
 
 await testAsync('W1 ★ 默认上限是 10 分钟（不是上一版的 10 秒），且失败后进入挂起而不是放弃', async () => {
-  const parts = setup({ enabled: true })
+  // 末尾的收尾支要拿到真实裁决（见该用例注释），所以那里开回合时协调者也要开口。
+  const parts = setup({ enabled: true }, { messageOnWake: true })
   const state = startRelay(parts.relay, { agent: parts.child, toolName: 'pwsh' })
 
   await delay(400)
@@ -348,7 +365,7 @@ await testAsync('W1 ★ 默认上限是 10 分钟（不是上一版的 10 秒）
 console.log('\n--- 2. 唤醒：父会话的下一个 turn/start 会触发重试 ---')
 
 await testAsync('W2 ★ 父会话开回合之后自动重试一次，子代理拿到真实裁决（不再是 next() 兜底）', async () => {
-  const parts = setup({ enabled: true, relayRetryWindowMs: 60000 })
+  const parts = setup({ enabled: true, relayRetryWindowMs: 60000 }, { messageOnWake: true })
   const state = startRelay(parts.relay, { agent: parts.child, toolName: 'pwsh', callId: 'call-7', reason: 'write outside the workspace' })
 
   await delay(200)
@@ -390,7 +407,9 @@ await testAsync('W2 ★ 父会话开回合之后自动重试一次，子代理�
 })
 
 await testAsync('W3 ★ 回合开了又关：醒来后**再验一次**，验不过就继续挂起（不盲问）', async () => {
-  const parts = setup({ enabled: true, relayRetryWindowMs: 60000 })
+  // 第一次唤醒后立刻关回合（协调者没开口）——保持旧场景；第二个回合才是「协调者开口、
+  // 应当重试成功」的那一支，所以只在第 2 次开回合时派 assistant/message。
+  const parts = setup({ enabled: true, relayRetryWindowMs: 60000 }, { messageOnWake: 2 })
   const state = startRelay(parts.relay, { agent: parts.child, toolName: 'pwsh' })
 
   await delay(150)
@@ -551,7 +570,7 @@ await testAsync('W7 ★ 挂起期间登记表里该 agent 的 n >= 1；挂起因
 
 await testAsync('W8 ★ 挂起中的重试是第二处占位来源：重试那一刻 n === 2，收尾之后归零', async () => {
   const tableKey = 'dsh-multitask:approval-wait:v1'
-  const parts = setup({ enabled: true, relayRetryWindowMs: 60000 })
+  const parts = setup({ enabled: true, relayRetryWindowMs: 60000 }, { messageOnWake: true })
 
   // 每次 `approval.request()` 那一刻的 `n`：首次转呈只有正常转呈那一处占位（1），
   // 唤醒后的重试叠加了挂起那一次（2）。这正是「计数而不是布尔」要表达的东西。

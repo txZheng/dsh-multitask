@@ -201,9 +201,38 @@ function reqOf(child, toolName, extra = {}) {
   return { agent: child, toolName, reason: `run ${toolName}`, ...extra }
 }
 
+/** 场景驱动：根会话在回合内发出一条 assistant/message（宿主按 session/event 派发）。 */
+function coordinatorMessage(parts) {
+  dispatch(parts.handlers, 'session/event', parts.parentSession, {
+    type: 'assistant/message',
+    data: { turn: 1, step: 1 },
+  })
+}
+
+/**
+ * 场景驱动：让协调者开口。等待已移入 FIFO 门内、只有队首等待，所以一条消息只配一张卡；
+ * 这里按小间隔连派若干条，给随后上位的每个队首各留一条（真实宿主也是 `turn/start`
+ * 之后才逐条产生分析文本）。本 helper 只驱动场景，不碰断言。
+ */
+function coordinatorSpeaks(parts, times = 12) {
+  for (let i = 0; i < times; i += 1) {
+    setTimeout(() => coordinatorMessage(parts), i * 25)
+  }
+}
+
 function openParentTurn(parts) {
   pushEvent(parts.parentSession, 'turn/start')
   dispatch(parts.handlers, 'session/event', parts.parentSession, { type: 'turn/start' })
+  coordinatorSpeaks(parts)
+}
+
+/**
+ * 结束当前回合。直接路径统一 relay 化后，入口先通知 + park，必须**等当前回合结束后**
+ * 的下一个 turn/start 才唤醒；本 helper 就是那个「当前回合结束」的场景驱动。
+ */
+function closeParentTurn(parts) {
+  pushEvent(parts.parentSession, 'turn/end')
+  dispatch(parts.handlers, 'session/event', parts.parentSession, { type: 'turn/end' })
 }
 
 function isTerminal(subs) {
@@ -227,6 +256,12 @@ await testAsync('Q1 ★ 两个子代理先后请求：第一张卡裁决前绝�
   const s1 = startRelay(parts.relay, reqOf(parts.children[0], 'pwsh-a'))
   const s2 = startRelay(parts.relay, reqOf(parts.children[1], 'pwsh-b'))
   await delay(80)
+  assert(parts.approvals.requests.length === 0, '统一 relay 化后入口只通知 + park，不直接抛卡')
+  assert(parts.subs.sent.length === 1, `首卡待裁决时只发首请求的通知（第二条延后），实际 ${parts.subs.sent.length}`)
+
+  closeParentTurn(parts)
+  openParentTurn(parts)
+  await delay(80)
 
   assert(
     parts.approvals.requests.length === 1,
@@ -246,6 +281,7 @@ await testAsync('Q1 ★ 两个子代理先后请求：第一张卡裁决前绝�
     `宿主调用顺序必须等于到达顺序，实际 ${parts.approvals.requests.map((r) => r.toolName).join(',')}`,
   )
   assert(s1.outcome === 'allow-first' && s2.outcome === 'allow-second', '两个子代理都应拿到各自那张卡的裁决')
+  assert(parts.subs.sent.length === 2, `首卡裁决后第二请求补发通知，最终两条各一条，实际 ${parts.subs.sent.length}`)
   for (const marker of [
     'MULTITASK-APPROVAL-QUEUE-ENTER id=1',
     'MULTITASK-APPROVAL-QUEUE-ENTER id=2',
@@ -264,10 +300,16 @@ await testAsync('Q2 ★ 排队期间：不发兜底/终局通知、不消耗 att
 
   const s1 = startRelay(parts.relay, reqOf(parts.children[0], 'pwsh-a'))
   const s2 = startRelay(parts.relay, reqOf(parts.children[1], 'pwsh-b'))
+  await delay(80)
+  const noticesAtPark = parts.subs.sent.length
+  assert(noticesAtPark === 1, `首卡待裁决时只有首请求的通知（第二条延后），实际 ${noticesAtPark} 条`)
+
+  closeParentTurn(parts)
+  openParentTurn(parts)
   await delay(120)
 
   assert(parts.approvals.requests.length === 1, `排队中的第二个请求不该向宿主抛卡（实际 ${parts.approvals.requests.length} 次）`)
-  assert(parts.subs.sent.length === 0, `没有失败就没有兜底通知，实际 ${parts.subs.sent.length} 条`)
+  assert(parts.subs.sent.length === noticesAtPark, `排队期间不得追加兜底/终局通知，实际 ${parts.subs.sent.length} 条`)
   assert(isTerminal(parts.subs) === false, '排队期间绝不能发「等待已结束」的终局通知')
   for (const reason of ['window-elapsed', 'attempts-exhausted']) {
     assert(
@@ -281,6 +323,7 @@ await testAsync('Q2 ★ 排队期间：不发兜底/终局通知、不消耗 att
 
   assert(parts.approvals.requests.length === 2, '队首释放后第二个必须补上')
   assert(s1.outcome !== undefined && s2.outcome !== undefined, '两个子代理都应拿到裁决')
+  assert(parts.subs.sent.length === 2, `首卡裁决后第二请求补发通知，最终两条各一条，实际 ${parts.subs.sent.length} 条`)
   assert(isTerminal(parts.subs) === false, '正常放行路径不该出现终局通知')
 })
 
@@ -331,6 +374,9 @@ await testAsync('Q4 ★ 队首异常 / 排队 abort / 排队 deadline 都回落 
     }, {}, { turnOpen: true })
     const s1 = startRelay(parts.relay, reqOf(parts.children[0], 'pwsh-a'))
     const s2 = startRelay(parts.relay, reqOf(parts.children[1], 'pwsh-b'))
+    await delay(60)
+    closeParentTurn(parts)
+    openParentTurn(parts)
     await Promise.all([s1.done, s2.done])
 
     assert(s1.outcome === 'next-result' && s1.nextCalls === 1, '队首异常必须 fail-closed 回落到下游')
@@ -353,6 +399,9 @@ await testAsync('Q4 ★ 队首异常 / 排队 abort / 排队 deadline 都回落 
     const s1 = startRelay(parts.relay, reqOf(parts.children[0], 'pwsh-a'))
     const controller = new AbortController()
     const s2 = startRelay(parts.relay, reqOf(parts.children[1], 'pwsh-b', { signal: controller.signal }))
+    await delay(60)
+    closeParentTurn(parts)
+    openParentTurn(parts)
     await delay(40)
     controller.abort()
     await delay(30)
@@ -381,6 +430,9 @@ await testAsync('Q4 ★ 队首异常 / 排队 abort / 排队 deadline 都回落 
 
     const s1 = startRelay(parts.relay, reqOf(parts.children[0], 'pwsh-a'))
     const s2 = startRelay(parts.relay, reqOf(parts.children[1], 'pwsh-b'))
+    await delay(60)
+    closeParentTurn(parts)
+    openParentTurn(parts)
     await delay(180)
 
     assert(s1.settled === false, '队首的卡还没裁决：拿到门的请求不受「排队上限」影响')
