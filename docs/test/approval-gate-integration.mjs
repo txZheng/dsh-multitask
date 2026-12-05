@@ -124,6 +124,14 @@ function closeTurn(session) {
   pushEvent(session, 'turn/end')
 }
 
+/** 把一条 session/event 派发给当前所有监听器（真实宿主按会话 scope 派发）。 */
+function dispatchSessionEvent(handlers, session, event) {
+  for (const entry of [...handlers]) {
+    if (entry.event !== 'session/event') continue
+    entry.handler(session, event)
+  }
+}
+
 /**
  * 造一个假 agent。
  *
@@ -1251,9 +1259,20 @@ function turnBoundaryScene(options = {}) {
   approvals.effectivePolicy = (session) => (session === parentSession ? 'ask' : 'never')
 
   const subs = fakeSubagents()
+  const scene = { parent, child, services: undefined, subs, approvals, parentSession, childSession }
   subs.onSend = () => {
     if (options.beforeOpen !== undefined) options.beforeOpen(parentSession)
-    if (options.openOnWake !== false) openTurn(parentSession)
+    if (options.openOnWake !== false) {
+      openTurn(parentSession)
+      if (options.messageOnWake === true) {
+        // 协调者的分析文本是回合打开**之后**才生成的；放到下一个宏任务派发，
+        // 让插件先完成 session/event 监听器注册（真实宿主也是这个顺序）。
+        // 同步派发会在监听器注册之前发生，等于没派发。
+        setTimeout(() => {
+          if (typeof scene.emitMessage === 'function') scene.emitMessage(parentSession)
+        }, 0)
+      }
+    }
   }
 
   const services = {
@@ -1261,13 +1280,20 @@ function turnBoundaryScene(options = {}) {
     agents: { get: (id) => (id === 'parent-1' ? parent : undefined) },
     subagents: subs,
   }
-  return { parent, child, services, subs, approvals, parentSession, childSession }
+  scene.services = services
+  return scene
 }
 
 await testAsync('I38 ★ 回合刚开：重试一次，把用户的决定拿回来（不再让用户自己去子会话）', async () => {
-  const { parent, child, services, subs, approvals } = turnBoundaryScene()
+  // 新时点：协调者的首条 assistant 消息先到，重放卡随后才出。
+  const scene = turnBoundaryScene({ messageOnWake: true })
+  const { parent, child, services, subs, approvals } = scene
 
   const { ctx, handlers, logs } = fakeCtx({ services })
+  scene.emitMessage = (session) => dispatchSessionEvent(handlers, session, {
+    type: 'assistant/message',
+    data: { turn: 1, step: 1 },
+  })
   apply(ctx, { enabled: true, relayRetryWindowMs: 500 })
   const relay = handlerFor(handlers, 'approval/request')
 
@@ -1285,12 +1311,22 @@ await testAsync('I38 ★ 回合刚开：重试一次，把用户的决定拿回�
     logs.info.some((m) => m.includes('MULTITASK-APPROVAL-RELAY-RETRY-RETRIED')),
     '重试成功要留一条可 grep 的记录（否则「卡片为什么出现了」无从查起）',
   )
+  assert(
+    logs.info.some((m) => m.includes('MULTITASK-APPROVAL-REPLAY-WAIT-MSG')),
+    '重放卡必须等协调者的首条 assistant 消息之后才出（新时点）',
+  )
 })
 
 await testAsync('I39 重试的载荷与首次**逐字相同**（否则用户会在不同时机看到不同措辞的卡）', async () => {
-  const { child, services, approvals } = turnBoundaryScene()
+  // 新时点：同上，先派发 assistant 消息再重放，才能拿到「首次失败 + 重试」两次请求。
+  const scene = turnBoundaryScene({ messageOnWake: true })
+  const { child, services, approvals } = scene
 
   const { ctx, handlers } = fakeCtx({ services })
+  scene.emitMessage = (session) => dispatchSessionEvent(handlers, session, {
+    type: 'assistant/message',
+    data: { turn: 1, step: 1 },
+  })
   apply(ctx, { enabled: true, relayRetryWindowMs: 500 })
   const relay = handlerFor(handlers, 'approval/request')
 

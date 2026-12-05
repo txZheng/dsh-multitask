@@ -238,6 +238,12 @@
  *                                           → 收尾（EXIT reason=relayed|timeout|aborted|turn-closed-again|…）
  *     MULTITASK-APPROVAL-WAIT-ENTER       转呈期间登记「这个子代理正在等审批」
  *     MULTITASK-APPROVAL-WAIT-EXIT        等到了（或被取消/抛错），撤销那份登记
+ *     MULTITASK-APPROVAL-QUEUE-ENTER      多张审批卡串行门：入队（id + 当前深度）
+ *     MULTITASK-APPROVAL-QUEUE-EXIT       串行门出队（id + 结局：settled|threw|aborted|deadline|disposed）
+ *     MULTITASK-APPROVAL-REPLAY-WAIT-START    重放前等根会话首条 assistant 消息：开始（id + 宽限）
+ *     MULTITASK-APPROVAL-REPLAY-WAIT-MSG     等到了消息，提前出卡（id）
+ *     MULTITASK-APPROVAL-REPLAY-WAIT-TIMEOUT 宽限到点，兜底出卡（id）
+ *     MULTITASK-APPROVAL-REPLAY-WAIT-ABORT   等待中被 abort，fail-closed 回落（id）
  *
  * ── 「回合刚好关着」：为什么会有个例，以及怎么补（本次修复）──────────────────
  *
@@ -535,6 +541,62 @@ const RELAY_TURN_RECHECK_MS = 300
  * （没有送达就没有唤醒，等下去只是白等）。
  */
 const NOTIFY_ACK_TIMEOUT_MS = 2000
+
+/**
+ * 「等宿主的审批卡串行门」的上限（毫秒，默认 10 分钟）。
+ *
+ * 一个请求可以排在另一个正在等用户裁决的卡后面；这张卡可能一直没人点，所以排队也必须
+ * 有界。到点**不终局、不放行**：只让这个请求回落到 `next()`（fail-closed），并记录一条
+ * 可 grep 的 `QUEUE-EXIT reason=deadline`。`config.relayQueueTimeoutMs` 可覆盖，传 0 关闭。
+ *
+ * ⚠️ 这条上限只约束「排队」这件事；卡已经抛出后等多久仍由宿主 / 用户的裁决决定，
+ * 本模块不改变那一段的语义（见 `withApprovalGate` 的注释）。
+ */
+const DEFAULT_RELAY_QUEUE_TIMEOUT_MS = 600000
+
+/**
+ * 重放前「等根会话本次回合首条 assistant 消息」的宽限（毫秒，默认 3000；0 = 关闭等待）。
+ *
+ * ── 为什么等的是消息，而不是 `turn/start` ─────────────────────────────────────
+ *
+ * 症状 1：重放绑在 `turn/start` 上（`waitForParentTurn` 一醒来就 `approval.request()`），
+ * 而协调者的分析/建议文本是**同一回合随后**才生成的。宿主把卡（pendingInteraction 投影）
+ * 与消息流分双通道渲染（`dsh-client-ui-session` / `dsh-client-ui-approval`），卡必然先
+ * 注册 —— 用户看到的就是「卡在分析之前弹出」。宿主侧的渲染顺序插件控制不了，插件能
+ * 控制的只有「何时调用 `approval.request`」：所以重放前先等根会话的
+ * `assistant/message`（宿主在 `dsh-agent-loop/src/agent.ts` 里 `session.append` 的那条，
+ * 事件类型见 `dsh-session/src/types.ts` 的 `SessionEventMap`），等不到就宽限兜底。
+ *
+ * ── 为什么默认 3000ms ────────────────────────────────────────────────────────
+ *
+ * 协调者从 `turn/start` 到第一条可见文本通常是「秒级」（一次模型调用的首帧）。3 秒
+ * 覆盖绝大多数真实情形，同时把「协调者本回合不说话」时额外引入的延迟压在一个人能
+ * 接受的量级；设 0 即退回旧行为（立即重放）。`config.relayReplayMessageWaitMs` 可覆盖。
+ *
+ * ⚠️ 这个宽限**只在重放路径**生效，首次转呈（父会话回合本来就开着）完全不动；而且
+ * 它发生在 FIFO 串行门**之前** —— 协调者思考期间不占住队首阻塞其他已排队的卡。
+ * 等待期同时受整体 `relayRetryWindowMs` deadline 约束，不引入第二套无限等待。
+ */
+const DEFAULT_RELAY_REPLAY_MESSAGE_WAIT_MS = 3000
+
+/** 串行门回落用的错误码：调用点据此跳过通知与重试，直接 `next()`（fail-closed）。 */
+const APPROVAL_QUEUE_FALLBACK_CODE = 'MULTITASK-APPROVAL-QUEUE-FALLBACK'
+
+/** 排队 abort / deadline / disposed 时抛给调用点的专用错误（绝不当成用户裁决）。 */
+class ApprovalQueueFallbackError extends Error {
+  constructor(reason) {
+    super(`approval request queue: ${reason}`)
+    this.name = 'ApprovalQueueFallbackError'
+    this.code = APPROVAL_QUEUE_FALLBACK_CODE
+    this.reason = reason
+  }
+}
+
+/** 是不是串行门的回落错误（host 自己的错误绝不会被误认成它）。 */
+function isApprovalQueueFallback(error) {
+  return error instanceof ApprovalQueueFallbackError
+    || (typeof error === 'object' && error !== null && error.code === APPROVAL_QUEUE_FALLBACK_CODE)
+}
 
 /**
  * 「某个子代理正在等审批」的跨模块登记表的键名（**逐字**跨文件契约）。
@@ -2667,6 +2729,26 @@ export function apply(ctx, config) {
     })()
 
     /**
+     * 串行门的上限：排在别人后面的请求最多等多久。与上面两个数一样，非法值退回默认
+     * （不能读成「不限制」——那会让子代理永久挂在队列里）。
+     */
+    const relayQueueTimeoutMs = (() => {
+      const raw = config?.relayQueueTimeoutMs
+      if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) return DEFAULT_RELAY_QUEUE_TIMEOUT_MS
+      return raw
+    })()
+
+    /**
+     * 重放前等根会话首条 assistant 消息的宽限。非法值退回默认，0 = 关闭等待（旧行为）。
+     * 与上面几个数同一口径：不能把非法值读成「无限等」。
+     */
+    const relayReplayMessageWaitMs = (() => {
+      const raw = config?.relayReplayMessageWaitMs
+      if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) return DEFAULT_RELAY_REPLAY_MESSAGE_WAIT_MS
+      return raw
+    })()
+
+    /**
      * 父会话此刻有没有**打开的回合** —— 复刻上游 `hasOpenTurn` 的判据。
      *
      * 上游实现（逐字）是从日志尾部倒序扫，`turn/start` 为真、`turn/end` 为假。
@@ -2848,6 +2930,123 @@ export function apply(ctx, config) {
       }
     })
 
+    /**
+     * 重放前等「根会话在本次回合的第一条 assistant 消息」（症状 1 的修复）。
+     *
+     * ── 等什么、怎么过滤 ────────────────────────────────────────────────────────
+     *
+     * 宿主把协调者的分析文本作为 `session.append('assistant/message', …)` 落到根会话
+     * （`dsh-agent-loop/src/agent.ts`），并以 `session/event` 派发给订阅者
+     * （事件形状见 `dsh-session/src/types.ts` 的 `SessionEventMap['assistant/message']`）。
+     * 所以这里订阅 `session/event`（同样 `{ global: true }`，理由见 `waitForParentTurn`），
+     * 只认 `event.type === 'assistant/message'` 且**会话就是当前审批的根会话**
+     * （按对象同一性或 session id 过滤，其他会话的消息不算）。
+     *
+     * 注册发生在 `waitForParentTurn` 返回之后 —— 也就是本次 `turn/start` 已经被观察到 ——
+     * 所以「注册后收到的第一条根会话 assistant 消息」正是「本次回合的首条消息」。
+     * 若消息其实在注册之前就已发出（事件比唤醒早一拍），这里等不到，由宽限兜底出卡 ——
+     * 与旧行为一致，只是多等一个宽限，不会把子代理挂死。
+     *
+     * ── 收尾（不泄漏、不双发） ─────────────────────────────────────────────────
+     *
+     * 所有出口都经过唯一的 `finish()`：注销 `session/event`、摘掉 abort 与 disposed
+     * 监听、清掉定时器。返回值 `{ kind }`：`message` / `timeout` / `abort` / `disposed`
+     * / `deadline`。其中 `abort` / `disposed` 走 fail-closed 回落（不抛卡、不终局通知），
+     * `deadline` 走既有终局路径 —— 都在调用点处理，本函数只负责发信号。
+     *
+     * @param context - `{ session, sessionId, signal, agent, graceMs, deadlineAt, requestId }`。
+     * @returns `{ kind }`：见上。
+     */
+    const waitForCoordinatorMessage = (context) => new Promise((resolve) => {
+      const { session, sessionId, signal, agent, graceMs, deadlineAt, requestId } = context
+      let settled = false
+      /** 已注册的清理动作；`finish` 是唯一出口，逐个执行后清空。 */
+      const cleanups = []
+      const addCleanup = (fn) => { if (typeof fn === 'function') cleanups.push(fn) }
+      const finish = (kind) => {
+        if (settled) return
+        settled = true
+        for (const cleanup of cleanups.splice(0)) {
+          try {
+            cleanup()
+          } catch {
+            // 清理失败不得影响审批本身。
+          }
+        }
+        resolve({ kind })
+      }
+
+      // 0 = 关闭等待：立即回落成「没等到」，出卡时点与旧行为逐字一致。
+      if (!(graceMs > 0)) {
+        finish('timeout')
+        return
+      }
+      noteReplayWait('START', requestId, `grace=${graceMs}ms`)
+
+      // ① 主信号：根会话的首条 assistant 消息。
+      try {
+        const disposer = ctx.on('session/event', (changed, event) => {
+          if (event?.type !== 'assistant/message') return
+          if (changed !== session && !(sessionId !== undefined && changed?.id === sessionId)) return
+          noteReplayWait('MSG', requestId)
+          finish('message')
+        }, { global: true })
+        if (typeof disposer === 'function') addCleanup(disposer)
+      } catch {
+        // 注册不上不致命：宽限兜底还在，但留痕——否则「为什么等满宽限」无从查起。
+        noteRetry('PARK-WAKE', 'no-assistant-message-hook', 'could not subscribe to session/event; falling back to the message-wait grace')
+      }
+
+      // ② abort：子代理那条调用被中止，立即收尾（fail-closed 回落）。
+      if (signal !== undefined && signal !== null) {
+        if (signal.aborted === true) {
+          noteReplayWait('ABORT', requestId)
+          finish('abort')
+          return
+        }
+        if (typeof signal.addEventListener === 'function') {
+          const onAbort = () => {
+            noteReplayWait('ABORT', requestId)
+            finish('abort')
+          }
+          try {
+            signal.addEventListener('abort', onAbort, { once: true })
+            addCleanup(() => signal.removeEventListener('abort', onAbort))
+          } catch {
+            // 信号对象不可订阅时只能靠 deadline 兜底。
+          }
+        }
+      }
+
+      // ③ 父 agent 被释放：再等下去也不会有消息。
+      try {
+        const disposer = ctx.on('agent/disposed', (payload) => {
+          if (payload?.agent === agent) finish('disposed')
+        })
+        if (typeof disposer === 'function') addCleanup(disposer)
+      } catch {
+        // 同 ①：不致命。
+      }
+
+      // ④ 计时：宽限与整体 deadline 取小者，不引入第二套无限等待。
+      const remaining = deadlineAt - Date.now()
+      if (!Number.isFinite(remaining) || remaining <= 0) {
+        finish('deadline')
+        return
+      }
+      const ms = Math.min(graceMs, Math.max(1, remaining))
+      const timer = setTimeout(() => {
+        if (Date.now() >= deadlineAt) {
+          finish('deadline')
+          return
+        }
+        noteReplayWait('TIMEOUT', requestId)
+        finish('timeout')
+      }, ms)
+      // 不 unref：这个定时器就是「宽限 + 整体 deadline」的唯一封顶句柄，
+      // unref 后若进程里没有别的活句柄，等待会随进程退出而永远不收尾（测试里尤其明显）。
+      addCleanup(() => clearTimeout(timer))
+    })
 
     /**
      * 等一个 promise，但最多等 `ms` 毫秒；超时返回 `fallback`。
@@ -2949,6 +3148,162 @@ export function apply(ctx, config) {
         // 日志通道不可用不能反过来炸掉审批。
       }
     }
+
+    // ── 「向宿主抛审批卡」的跨请求 FIFO 串行门 ────────────────────────────────
+    //
+    // 宿主把待答交互按会话折叠成一张可见卡（后发布者胜出），而本模块把所有子代理的审批
+    // 都打到同一根会话：多张卡并存时只有最后一张看得见 —— 用户看到的就是「后发被吞 +
+    // 新卡插队」。所以这里把**所有** `approval.request()` 调用点收进同一道门：首次转呈
+    // 与唤醒后的重放共用它，同一时刻只有最早入队的那个请求真正调用宿主；它 resolve /
+    // reject（无论 allowed / denied / error）之后才放行下一个。
+    //
+    // 顺序 = `approval/request` 事件到达顺序（重放在它真正要重发时入队），**不按** agent
+    // 或 session 去重 —— 每个请求都必须最终被呈现。串行只发生在「调用宿主的进入权」上：
+    // 队首内部的回合判断、挂起、tx.2 的全部行为逐字不变；排队中的请求不进入它自己的
+    // deadline / attempts 生命周期（那是队首才有的东西），也不会收到终局通知。
+    //
+    // 两条兜底保证不把子代理永久挂在队列上：signal abort 与排队上限（deadline）。两者
+    // 都抛专用错误，由调用点跳过通知 / 重试、**直接回落 `next()`**（fail-closed）。
+    // 若队首那次宿主调用本身挂住，它占着门直到自己 settle；后来的请求各自超时回落，
+    // 不会因为前面挂住而被无限期吞掉。
+    const approvalQueue = []
+    let approvalQueueActive = null
+    let approvalQueueSeq = 0
+
+    /** 记一行串行门日志（固定标识，ENTER / EXIT 成对）。 */
+    const noteQueue = (kind, id, detail) => {
+      try {
+        ctx.logger?.info?.(
+          `dsh-multitask: MULTITASK-APPROVAL-QUEUE-${kind} id=${id}` +
+            ` depth=${approvalQueue.length + (approvalQueueActive === null ? 0 : 1)}` +
+            `${detail === undefined ? '' : ` — ${detail}`}`,
+        )
+      } catch {
+        // 与其它日志点同理：日志通道不可用不能反过来炸掉审批。
+      }
+    }
+
+    /** 记一行「重放前等消息」的日志（固定标识，带请求 id；见文件头标识表）。 */
+    const noteReplayWait = (kind, id, detail) => {
+      try {
+        ctx.logger?.info?.(
+          `dsh-multitask: MULTITASK-APPROVAL-REPLAY-WAIT-${kind} id=${id}` +
+            `${detail === undefined ? '' : ` — ${detail}`}`,
+        )
+      } catch {
+        // 同上：日志通道不可用不能反过来炸掉审批。
+      }
+    }
+
+    /** 把还在排队的条目摘掉并回落（已经是队首的只结束等待，门要等那次调用自己收尾）。 */
+    const dropQueueEntry = (entry, reason) => {
+      if (entry.settled) return false
+      entry.settled = true
+      if (entry.timer !== null) clearTimeout(entry.timer)
+      if (typeof entry.disposeAbort === 'function') entry.disposeAbort()
+      if (typeof entry.disposeDisposed === 'function') entry.disposeDisposed()
+      const at = approvalQueue.indexOf(entry)
+      if (at >= 0) approvalQueue.splice(at, 1)
+      noteQueue('EXIT', entry.id, `reason=${reason}`)
+      entry.reject(new ApprovalQueueFallbackError(reason))
+      return true
+    }
+
+    /** 一次宿主调用收尾：无论成功、抛错还是先前已回落，都必须把门交给下一个。 */
+    const finishQueueEntry = (entry, reason, value, error) => {
+      const wasActive = approvalQueueActive === entry
+      if (!entry.settled) {
+        entry.settled = true
+        if (entry.timer !== null) clearTimeout(entry.timer)
+        if (typeof entry.disposeAbort === 'function') entry.disposeAbort()
+        if (typeof entry.disposeDisposed === 'function') entry.disposeDisposed()
+        const at = approvalQueue.indexOf(entry)
+        if (at >= 0) approvalQueue.splice(at, 1)
+        noteQueue('EXIT', entry.id, `reason=${reason}`)
+        if (error === undefined) entry.resolve(value)
+        else entry.reject(error)
+      }
+      if (wasActive) {
+        approvalQueueActive = null
+        pumpApprovalQueue()
+      }
+    }
+
+    /** 把门交给队首；已 abort 的条目直接跳过（不消耗门）。 */
+    const pumpApprovalQueue = () => {
+      if (approvalQueueActive !== null) return
+      while (approvalQueue.length > 0) {
+        const entry = approvalQueue.shift()
+        if (entry.settled) continue
+        if (entry.signal?.aborted === true) {
+          dropQueueEntry(entry, 'aborted')
+          continue
+        }
+        // 上限只约束「排队」：一旦拿到门、卡真的抛给宿主，等多久是用户的事，
+        // 不再被这个计时器打断（否则一张没人点的卡会把自己的请求在 10 分钟后掐掉）。
+        if (entry.timer !== null) {
+          clearTimeout(entry.timer)
+          entry.timer = null
+        }
+        approvalQueueActive = entry
+        noteQueue('HEAD', entry.id, 'gate acquired')
+        Promise.resolve()
+          .then(entry.call)
+          .then(
+            (value) => finishQueueEntry(entry, 'settled', value, undefined),
+            (error) => finishQueueEntry(entry, 'threw', undefined, error),
+          )
+        return
+      }
+    }
+
+    /**
+     * 经串行门调用宿主。`signal` 中止 / 排队超时 / 相关 agent disposed 都会回落，
+     * 绝不把宿主的返回值误当成用户裁决。
+     *
+     * @param call - `() => approval.request(payload)`，只有在队首时才真正执行。
+     * @param options - `{ signal, agents }`：`agents` 用于 disposed 时清理排队项。
+     * @returns 宿主裁决；排队失败时抛 `ApprovalQueueFallbackError`。
+     */
+    const withApprovalGate = (call, { signal, agents } = {}) => new Promise((resolve, reject) => {
+      // 入队时**已经**中止的请求走既有路径：照样调用宿主、由既有 catch 记下
+      // `NOTIFY-SKIPPED reason=signal-aborted` 再回落。排队门只接管「入队之后才发生」的
+      // abort —— 那才是本修复引入的新等待状态，不能改变中止请求的既有日志与回落形状。
+      const queueSignal = signal?.aborted === true ? undefined : signal
+      const entry = {
+        id: ++approvalQueueSeq,
+        call,
+        signal: queueSignal,
+        resolve,
+        reject,
+        settled: false,
+        timer: null,
+        disposeAbort: undefined,
+        disposeDisposed: undefined,
+      }
+      if (queueSignal !== undefined && queueSignal !== null && typeof queueSignal.addEventListener === 'function') {
+        const onAbort = () => {
+          if (dropQueueEntry(entry, 'aborted')) pumpApprovalQueue()
+        }
+        queueSignal.addEventListener('abort', onAbort, { once: true })
+        entry.disposeAbort = () => queueSignal.removeEventListener('abort', onAbort)
+      }
+      if (Array.isArray(agents) && agents.length > 0 && typeof ctx.on === 'function') {
+        const disposer = ctx.on('agent/disposed', (payload) => {
+          if (!agents.includes(payload?.agent)) return
+          if (dropQueueEntry(entry, 'disposed')) pumpApprovalQueue()
+        })
+        if (typeof disposer === 'function') entry.disposeDisposed = disposer
+      }
+      if (relayQueueTimeoutMs > 0) {
+        entry.timer = setTimeout(() => {
+          if (dropQueueEntry(entry, 'deadline')) pumpApprovalQueue()
+        }, relayQueueTimeoutMs)
+      }
+      approvalQueue.push(entry)
+      noteQueue('ENTER', entry.id, `pending=${approvalQueue.length}`)
+      pumpApprovalQueue()
+    })
 
     /**
      * 组装转呈用的载荷 —— 首次转呈与「唤醒后重试」**必须**产生逐字相同的载荷。
@@ -3200,8 +3555,54 @@ export function apply(ctx, config) {
           waitEnter(waitIds)
           noteWait('ENTER', waitIds, 'retry')
           try {
-            outcome = await approval.request(buildRelayPayload({ root, name, id, why, source }))
+            // ── 重放前先等根会话本次回合的首条 assistant 消息（症状 1 的修复）──────────
+            //
+            // 宿主把卡（pendingInteraction 投影）与消息流分双通道渲染，卡先注册就必然压在
+            // 协调者的分析/建议之前。宿主侧渲染顺序插件改不了，插件能控制的只有「何时
+            // 调用 approval.request」：所以在这里等一次消息，收到即出卡，等不到走宽限。
+            //
+            // ⚠️ 等待发生在**入队之前**：协调者思考期间不占住队首、不阻塞其他已排队的卡；
+            // 多个请求可以并行等待，随后按各自到达顺序入队（FIFO 由串行门保证）。
+            // ⚠️ 等待受整体 deadline 约束：到点走既有终局/通知路径，不绕过、不双发。
+            // ⚠️ abort / disposed 走队列既有的 fail-closed 回落：不抛卡、不追加终局通知。
+            const messageWait = await waitForCoordinatorMessage({
+              session: parentSession,
+              sessionId: parentSessionId,
+              signal: source?.signal,
+              agent: root,
+              graceMs: relayReplayMessageWaitMs,
+              deadlineAt,
+              requestId: id,
+            })
+            if (messageWait.kind === 'abort') {
+              noteRetry('SKIPPED', 'message-wait-aborted')
+              noteRetry('PARK-EXIT', 'aborted', `attempts=${attempts}`)
+              return undefined
+            }
+            if (messageWait.kind === 'disposed') {
+              noteRetry('SKIPPED', 'parent-disposed-message-wait', 'the relaying agent was disposed while waiting for the first assistant message')
+              noteRetry('PARK-EXIT', 'parent-disposed', `attempts=${attempts}`)
+              return undefined
+            }
+            if (messageWait.kind === 'deadline') {
+              noteRetry('FAILED', 'window-elapsed', `the coordinator emitted no message before the ${relayRetryWindowMs}ms window elapsed`)
+              noteRetry('PARK-EXIT', 'timeout', `attempts=${attempts}`)
+              await deliverTerminalNotice('window-elapsed', `no message within ${relayRetryWindowMs}ms`)
+              return undefined
+            }
+
+            // 重放与首次转呈**共用同一道门**：唤醒后两张卡同时抢宿主时也不会并发可见。
+            outcome = await withApprovalGate(
+              () => approval.request(buildRelayPayload({ root, name, id, why, source })),
+              { signal: source?.signal, agents: [agent, root] },
+            )
           } catch (retryError) {
+            // 排队期间 abort / 超时 / disposed 是 fail-closed 的回落，不是「用户拒绝」，
+            // 也不该再发终局通知或继续消耗次数 —— 直接退回下游。
+            if (isApprovalQueueFallback(retryError)) {
+              noteRetry('SKIPPED', `queue-${retryError.reason}`)
+              return undefined
+            }
             failure = retryError
           } finally {
             waitExit(waitIds)
@@ -3299,8 +3700,13 @@ export function apply(ctx, config) {
           waitEnter(waitIds)
           noteWait('ENTER', waitIds)
           try {
-            outcome = await approval.request(
-              buildRelayPayload({ root: parent, name: toolName, id: childId, why: original, source: request }),
+            // 串行门：所有子代理的卡都打到同一根会话，宿主只显示最后一张 —— 必须排队。
+            // 门内逻辑（登记 / 撤销 / 载荷）逐字不变，只有「调用宿主的进入权」被串行化。
+            outcome = await withApprovalGate(
+              () => approval.request(
+                buildRelayPayload({ root: parent, name: toolName, id: childId, why: original, source: request }),
+              ),
+              { signal: request?.signal, agents: [agent, parent] },
             )
           } finally {
             waitExit(waitIds)
@@ -3316,6 +3722,19 @@ export function apply(ctx, config) {
           }
           return outcome
         } catch (error) {
+          // 串行门的回落（排队中 abort / deadline / disposed）不是「转呈失败」：
+          // 没有卡出现过，所以既不发兜底通知、也不等回合重试 —— 直接 fail-closed 到下游。
+          if (isApprovalQueueFallback(error)) {
+            try {
+              ctx.logger?.info?.(
+                `dsh-multitask: MULTITASK-APPROVAL-QUEUE-FALLBACK reason=${String(error.reason)} — fell back to next() without showing a card`,
+              )
+            } catch {
+              // 同上：日志通道不可用不能反过来炸掉审批。
+            }
+            return await next()
+          }
+
           // 转呈失败（父会话此刻没有打开的回合、父会话已结束、服务缺失…）时**退回原路径**：
           // 上游的应答者仍会按老样子处理，最坏结果是 fail-closed 的 `unavailable`。
           // 不能因为转呈不了就把一次拒绝变成放行。
