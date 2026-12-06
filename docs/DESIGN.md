@@ -686,7 +686,7 @@ The `pipe-to-shell` pattern only recognises `|` followed by a shell name, so the
 
 So the judgement runs in two passes:
 
-1. For **text-shaped patterns** (`pipe-to-shell` / `pipe-to-iex` / `invoke-expression`), check each hit one by one: if the hit falls inside quotes and the token before the quote is a parameter name or cmdlet with **pure data/regex semantics** (`-Pattern` / `-match` / `-like` / `-eq` / `Select-String` …), skip that one hit;
+1. For **text-shaped patterns** (`pipe-to-shell` / `pipe-to-iex` / `invoke-expression`), check each hit one by one: if the hit falls inside quotes and the token before the quote is a parameter name or cmdlet with **pure data/regex semantics** (`-Pattern` / `-match` / `-like` / `-eq` / `Select-String` / `grep` with flag combinations / the leading `/…/` regex of an `awk` program …), skip that one hit; the same applies when the hit falls inside a heredoc body (`<<'PY' … PY`), which is data to the shell;
 2. **Every other** hit in the same command is still judged dangerous — one hit that is not a literal and the whole line is dangerous.
 
 `-Command` / `-c` are deliberately **not** on the data-semantics list: their quoted content goes into the interpreter, and `pwsh -Command "cat x | sh"` is a real pipeline command.

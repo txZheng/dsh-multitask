@@ -1031,7 +1031,9 @@ cat urls.txt | sh                                    # 真的把内容喂给 she
 
 1. 对**文本型模式**（`pipe-to-shell` / `pipe-to-iex` / `invoke-expression`）逐个命中检查，
    命中点若落在引号内、且引号前面是**纯数据/正则语义**的参数名或 cmdlet
-   （`-Pattern` / `-match` / `-like` / `-eq` / `Select-String` …），就跳过这一个命中；
+   （`-Pattern` / `-match` / `-like` / `-eq` / `Select-String` / `grep`（含开关组合）/
+   `awk` 程序开头的 `/…/` 正则 …），就跳过这一个命中；
+   命中点落在 heredoc 正文（`<<'PY' … PY`）内时同样跳过 —— 那对 shell 是数据；
 2. 同一条命令里**其余**命中照旧判危险 —— 只要有一个不是字面量，整条就是危险的。
 
 `-Command` / `-c` 刻意**不在**数据语义名单里：它们的引号内容会进解释器，

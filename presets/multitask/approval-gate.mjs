@@ -377,7 +377,10 @@ export const DANGER_PATTERNS = [
   // ── 递归 / 强制删除（工作区**之内**的破坏，沙箱允许，正是本级要补的洞）──────
   // `rm -rf` / `rm -fr` / `rm -r -f` / `rm --recursive`（PowerShell 里 `rm` 是
   // `Remove-Item` 的别名，所以这一条在 win32 上同样命中）
-  { id: 'rm-recursive-force', re: /\brm\b[^\n]*?(?:\s-[a-z]*[rf][a-z]*\b|\s--(?:recursive|force)\b)/i },
+  // ⚠️ 只有**递归**开关才命中：flag 组合里必须含 `r` / `R`（`-rf` / `-fr` / `-Rf` …）
+  //    或写全 `--recursive`。`-f` / `--force` 单独出现是纯强制删除，日常清理
+  //    临时文件（`rm -f "$TMP"`）不该问；这与目标判据的 `RECURSIVE_FLAG` 语义一致。
+  { id: 'rm-recursive-force', re: /\brm\b[^\n]*?(?:\s-[a-z]*r[a-z]*\b|\s--recursive\b)/i },
   // PowerShell：Remove-Item 带 -Recurse 或 -Force
   { id: 'remove-item-force', re: /\bRemove-Item\b[^\n]*?-(?:Recurse|Force)\b/i },
   // cmd：del /s /q、erase /q
@@ -1114,6 +1117,9 @@ function onlyDevNullRedirectHits(command, re) {
 export function classifyShellCommand(command, danger = DANGER_PATTERNS, safe = SAFE_PATTERNS, options = {}) {
   if (typeof command !== 'string' || command.trim() === '') return undefined
   const readOnly = options?.readOnlyExemption === false ? false : isReadOnlyCommand(command)
+  // heredoc 正文是**数据**：脚本里写一段含 `| sh` 的正则字面量不等于执行管道。
+  // 与下面的引号豁免同属「文本型模式」的窄出口，只影响 TEXTUAL_PATTERN_IDS。
+  const heredocRanges = heredocBodyRanges(command)
   for (const { re } of safe) {
     try {
       if (re.test(command)) return undefined
@@ -1138,7 +1144,12 @@ export function classifyShellCommand(command, danger = DANGER_PATTERNS, safe = S
       // 一个真的 `| sh`。所以扫**全部**命中，只要有一个不是字面量就判危险。
       const scan = new RegExp(re.source, re.flags.includes('g') ? re.flags : `${re.flags}g`)
       for (let match = scan.exec(command); match !== null; match = scan.exec(command)) {
-        if (!isQuotedDataLiteral(command, match.index)) return id
+        if (
+          !isQuotedDataLiteral(command, match.index) &&
+          !heredocRanges.some(([start, end]) => match.index >= start && match.index < end)
+        ) {
+          return id
+        }
         // 零宽匹配时手动推进，否则 exec 会原地不动、死循环。
         if (match[0] === '') scan.lastIndex += 1
       }
@@ -1339,6 +1350,46 @@ export function resolvedTargetsOf(command) {
 }
 
 /**
+ * 计算 heredoc 正文的半开区间 `[start, end)`。
+ *
+ * 误报实录：`python3 - <<'PY'` 的脚本正文里有一行正则字面量含 `|bash`，被
+ * `pipe-to-shell` 当成真管道。heredoc 的正文写法上是 here-document 的**数据**，
+ * 只有正文之外的 `cmd | sh` 才是管道 —— 所以命中点落在正文里就跳过。
+ *
+ * 识别 `<<TAG` / `<<-TAG` / `<<'TAG'` / `<<"TAG"`；正文从起报行的下一行开始，
+ * 到独占一行的 TAG 为止（`<<-` 的缩进由 `trim` 统一处理）。多行命令里可以有多个
+ * heredoc，逐个记录；识别不出来就不豁免（fail-closed 方向）。
+ *
+ * @returns `[start, end][]`。
+ */
+function heredocBodyRanges(command) {
+  const ranges = []
+  const opener = /<<-?[ \t]*(['"]?)([A-Za-z_][\w.-]*)\1/g
+  for (let match = opener.exec(command); match !== null; match = opener.exec(command)) {
+    const tag = match[2]
+    // `echo "<<EOF"` 这类引号里的文本不是 heredoc 运算符 —— 不认它，避免正文区间
+    // 把后面真正的 `cmd | sh` 一并吃掉。
+    if (match.index > 0 && /['"]/.test(command[match.index - 1])) continue
+    const openerEnd = command.indexOf('\n', match.index)
+    if (openerEnd < 0) break
+    let cursor = openerEnd + 1
+    let end = -1
+    while (cursor <= command.length) {
+      const newline = command.indexOf('\n', cursor)
+      const stop = newline < 0 ? command.length : newline
+      if (command.slice(cursor, stop).trim() === tag) {
+        end = newline < 0 ? command.length : newline + 1
+        break
+      }
+      if (newline < 0) break
+      cursor = newline + 1
+    }
+    if (end > openerEnd) ranges.push([openerEnd + 1, end])
+  }
+  return ranges
+}
+
+/**
  * 判断一个**数据/正则参数**的引号内文本里出现的关键词，是否只是字面量。
  *
  * ── 为什么需要这条（实测误报的反面证据）─────────────────────────────────────
@@ -1358,10 +1409,19 @@ export function resolvedTargetsOf(command) {
  * 的那一小类（`-Pattern` / `-match` / `-like` / `-eq` / `Select-String` …），
  * `-Command` / `-c` 刻意**不在**名单里 —— 它们的引号内容会进解释器。
  *
+ * 实测补录：`grep -rn "…\|dsh-multitask/presets" …`、`grep -rn -i "…\|dsh-profile-sdk…" …`、
+ * `git ls-files | grep -E '…|dsh-paper-preflight|…'` 的首参数也是纯模式串，于是 `grep`
+ * （含 `-E` / `-F` / `-i` / `-rn` 等开关组合）与 `egrep` / `fgrep` 一并收录。
+ * `awk` 的首个引号参数是**程序代码**：只豁免落在程序开头 `/…/` 正则字面量内的命中；
+ * `awk '{ system("curl x | sh") }'` 会真的进 shell，绝不能豁免。
+ *
  * @param command - 整条命令文本。
  * @param index - 危险关键词匹配到的下标。
  * @returns 该命中只是数据字面量时为 true。
  */
+const DATA_ARGUMENT_BEFORE_QUOTE =
+  /(?:\b-?(?:Pattern|match|notmatch|like|notlike|eq|ne|contains|notcontains|replace|split|regex)|\bSelect-String|\b(?:e|f)?grep\b(?:[ \t]+-[\w-]+)*|\bawk\b(?:[ \t]+-[\w-]+)*)\s+$/i
+
 function isQuotedDataLiteral(command, index) {
   // 向前扫，找出匹配点是否处于一个未闭合的引号内。
   let quote
@@ -1381,9 +1441,17 @@ function isQuotedDataLiteral(command, index) {
 
   // 引号前必须紧跟一个**纯数据语义**的参数名或 cmdlet 名。
   const before = command.slice(0, quoteStart)
-  return /(?:\b-?(?:Pattern|match|notmatch|like|notlike|eq|ne|contains|notcontains|replace|split|regex)|\bSelect-String)\s+$/i.test(
-    before,
-  )
+  if (!DATA_ARGUMENT_BEFORE_QUOTE.test(before)) return false
+  // awk 的首个引号参数是程序：只有落在开头的 `/…/` 正则字面量内才算数据，
+  // `system("… | sh")` 这类会进解释器的写法仍必须判危险。
+  if (/\bawk\b/i.test(before)) {
+    const quoteEnd = command.indexOf(quote, quoteStart + 1)
+    const program = command.slice(quoteStart + 1, quoteEnd < 0 ? command.length : quoteEnd)
+    const firstRegex = /^\s*\/((?:\\.|[^/\\])*)\//.exec(program)
+    if (!firstRegex) return false
+    return index < quoteStart + 1 + firstRegex[0].length
+  }
+  return true
 }
 
 /**

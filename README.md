@@ -351,7 +351,7 @@ Only if that window elapses with the parent session never opening a turn (**10 m
 
 Level 1 is a **pattern table, not an AI review**. It only ever *adds* a prompt: a command no pattern matches is equivalent to not having this module at all. The families it matches:
 
-- **Recursive / forced deletion** — `rm -rf`, `Remove-Item -Recurse` / `-Force`, `del /q`, `rd /s`
+- **Recursive deletion** — `rm -rf` / `rm -fr` (a bare `-f` / `--force` is not matched), `Remove-Item -Recurse` / `-Force`, `del /q`, `rd /s`
 - **Disk and boot operations** — `format X:`, `diskpart` / `fdisk` / `parted` / `mkfs`, `dd of=`, `bcdedit` / `bootrec`
 - **Power state** — `shutdown`, `Restart-Computer`, `Stop-Computer`, `reboot`
 - **Git history and remote destruction** — `push --force` / `--force-with-lease` / `-f`, `reset --hard`, `clean -f`, `filter-branch` / `filter-repo`, `remote remove`, `checkout -- .`
@@ -362,7 +362,7 @@ Level 1 is a **pattern table, not an AI review**. It only ever *adds* a prompt: 
 
 Deliberately **not** matched, so do not "fix" it into prompting on harmless commands: dry runs such as `git clean -nd`; `icacls` on a path without a mutation flag; bare `net user` and `wmic process list`; `chmod +x`; reading credential files; `ls /etc`. Writing **outside the workspace** is a separate check, made on the write tools' `file_path` rather than on command text.
 
-Quoted text is judged by its context: inside `-Pattern` / `-match` / `-like` / `-eq` / `Select-String` the command text is not treated as code, so searching *for* a dangerous string does not prompt — while the body of `-Command` / `-c` deliberately **is** treated as code, so a dangerous command inside it does prompt.
+Quoted text is judged by its context: inside `-Pattern` / `-match` / `-like` / `-eq` / `Select-String` / `grep` (with flag combinations such as `-E` / `-rn`) / the leading `/…/` regex of an `awk` program, the command text is not treated as code, so searching *for* a dangerous string does not prompt — while the body of `-Command` / `-c` deliberately **is** treated as code, so a dangerous command inside it does prompt.
 
 ### What the approval card shows
 

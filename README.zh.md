@@ -351,7 +351,7 @@ DSH 有一个实验特性「自动审查」：它把权限预设切成 `auto`，
 
 第一级是一张**模式表，不是 AI 审查**。它只可能**增加**一次询问：一条模式都没命中的命令，等于没有这个模块。它匹配的家族如下：
 
-- **递归 / 强制删除** —— `rm -rf`、`Remove-Item -Recurse` / `-Force`、`del /q`、`rd /s`
+- **递归删除** —— `rm -rf` / `rm -fr`（单独的 `-f` / `--force` 不命中）、`Remove-Item -Recurse` / `-Force`、`del /q`、`rd /s`
 - **磁盘与启动项操作** —— `format X:`、`diskpart` / `fdisk` / `parted` / `mkfs`、`dd of=`、`bcdedit` / `bootrec`
 - **电源状态** —— `shutdown`、`Restart-Computer`、`Stop-Computer`、`reboot`
 - **Git 历史与远端破坏** —— `push --force` / `--force-with-lease` / `-f`、`reset --hard`、`clean -f`、`filter-branch` / `filter-repo`、`remote remove`、`checkout -- .`
@@ -362,7 +362,7 @@ DSH 有一个实验特性「自动审查」：它把权限预设切成 `auto`，
 
 以下是**刻意不匹配**的，别把它「修」成对无害命令也弹窗：`git clean -nd` 这类 dry run；不带变更开关的 `icacls`；裸的 `net user` 与 `wmic process list`；`chmod +x`；读凭据文件；`ls /etc`。往**工作区之外写**是另一条独立判据，看的是写工具的 `file_path`，不是命令文本。
 
-引号里的文本按上下文判定：在 `-Pattern` / `-match` / `-like` / `-eq` / `Select-String` 之内，命令文本不被当作代码，所以「搜索」一个危险字符串不会弹窗 —— 而 `-Command` / `-c` 的正文**刻意**当作代码，所以它里面的危险命令会弹窗。
+引号里的文本按上下文判定：在 `-Pattern` / `-match` / `-like` / `-eq` / `Select-String` / `grep`（含 `-E` / `-rn` 等开关组合）/ `awk` 程序开头的 `/…/` 正则之内，命令文本不被当作代码，所以「搜索」一个危险字符串不会弹窗 —— 而 `-Command` / `-c` 的正文**刻意**当作代码，所以它里面的危险命令会弹窗。
 
 ### 审批卡上写了什么
 
