@@ -1043,7 +1043,106 @@ export function isReadOnlyCommand(command) {
  * @param re - `system-path-write` 的正则（调用方传入，保持模式表为唯一来源）。
  * @returns 所有命中都确属 /dev/null 重定向时为 true。
  */
-const SYSTEM_PATH_TOKEN = /\/(?:etc|usr|bin|sbin|boot|dev|proc|sys)\/|[a-z]:[\\/](?:Windows|Program Files(?: \(x86\))?|ProgramData)\b/i
+// 路径段必须**起于**系统段：`/usr/local/bin/x` 算，`/Users/sugar/anaconda3/bin/zstd`
+// 里的 `/bin/` 不算（它是路径中途的一个普通目录名）；`.devmode-review-tmp` 里的 `dev`
+// 只是文件名片段，更不算。负向前查挡的是「系统段名碰巧出现在别处的路径里」。
+const SYSTEM_PATH_TOKEN = /(?<![\w.-])\/(?:etc|usr|bin|sbin|boot|dev|proc|sys)\/|(?<![\w.-])[a-z]:[\\/](?:Windows|Program Files(?: \(x86\))?|ProgramData)\b/i
+const SYSTEM_PATH_TARGET = /^(?:\/(?:etc|usr|bin|sbin|boot|dev|proc|sys)\/|[a-z]:[\\/](?:Windows|Program Files(?: \(x86\))?|ProgramData)\b)/i
+const SYSTEM_PATH_WRITE_VERB =
+  /\b(?:Set-Content|Add-Content|Clear-Content|Out-File|New-Item|Remove-Item|Set-Item|Copy-Item|Move-Item|Rename-Item|cp|copy|mv|move|dd|truncate|touch|tee|install|rm|del|erase)\b[^\n;&|]*$/i
+
+/**
+ * 残留的系统路径字面是否位于「会写」的上下文。
+ *
+ * 只读参数（`stat "$d"` / `for d in …`）、被调用命令的绝对路径（`/…/bin/zstd`）、
+ * 测试数据里的 shebang 都不写任何东西；`cp a /dev/disk0` 这类才是真写目标。
+ */
+function isSystemPathWriteContext(text, index) {
+  const lineStart = text.lastIndexOf('\n', index - 1) + 1
+  let stmtStart = lineStart
+  for (let i = lineStart; i < index; i += 1) {
+    if (text[i] === ';' || text[i] === '|' || text[i] === '&') stmtStart = i + 1
+  }
+  const before = text.slice(stmtStart, index)
+  if (/(?:^|[^=!<>])>>?[ \t]*&?[ \t]*$/.test(before)) return true
+  return SYSTEM_PATH_WRITE_VERB.test(before)
+}
+
+/** 与上表同一口径，只看系统的**写目标**：真写 `/dev/null` 仍按既有豁免语义放行。 */
+function residueHasSystemPathWrite(text) {
+  const scan = new RegExp(SYSTEM_PATH_TOKEN.source, `${SYSTEM_PATH_TOKEN.flags}g`)
+  for (let match = scan.exec(text); match !== null; match = scan.exec(text)) {
+    if (text.slice(match.index).startsWith('/dev/null')) continue
+    if (isSystemPathWriteContext(text, match.index)) return true
+  }
+  return false
+}
+
+/** `> "$OUT/x"` 这类间接目标：能由同段赋值解析就解析，解析不出按 fail-closed。 */
+function resolveAssignedTarget(command, target) {
+  const ref = /^\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/.exec(target)
+  if (!ref) return undefined
+  const name = ref[1] || ref[2]
+  const assign = new RegExp(`(?:^|[\\n;&|])\\s*${name}=([^\\s'"|&;<>$]+)`, 'g')
+  let value
+  for (let match = assign.exec(command); match !== null; match = assign.exec(command)) value = match[1]
+  return value === undefined ? undefined : value + target.slice(ref[0].length)
+}
+
+/**
+ * `system-path-write` 的窄出口：所有命中都必须**指向**系统路径才算危险。
+ * 只有 `/dev/null` 的命中交给上面那一档；这里只补上「字面像系统路径、实际写在工作区」
+ * 这一类误报（变量赋值行、shebang 行、被调用命令路径、引号内测试数据）。
+ * 任何解析不出的形态都返回 true（继续拦），不放宽 fail-closed。
+ */
+function hasGenuineSystemPathWrite(command, re) {
+  const scan = new RegExp(re.source, re.flags.includes('g') ? re.flags : `${re.flags}g`)
+  for (let match = scan.exec(command); match !== null; match = scan.exec(command)) {
+    if (match[0] === '') {
+      scan.lastIndex += 1
+      continue
+    }
+    const lineStart = command.lastIndexOf('\n', match.index - 1) + 1
+    const prefix = command.slice(lineStart, match.index)
+    if (/^\s*#!/.test(prefix)) continue
+    if (/^\s*[A-Za-z_]\w*=\S*$/.test(prefix)) continue
+    if (isQuotedDataLiteral(command, match.index)) continue
+
+    const operator = /^(>>?)/.exec(match[0])
+    let i
+    if (operator) {
+      i = match.index + operator[1].length
+      while (command[i] === ' ' || command[i] === '\t') i += 1
+      if (command[i] === '&') i += 1
+      if (command[i] === "'" || command[i] === '"') i += 1
+    } else {
+      const token = SYSTEM_PATH_TOKEN.exec(match[0])
+      if (!token) return true
+      i = match.index + token.index
+    }
+    // 反斜杠必须留在目标里，否则 `C:\Windows\...` 会被截成 `C:` 而漏判。
+    const raw = /^[^ \t\r\n;|&<>'"$`{}()]+/.exec(command.slice(i))
+    if (!raw) return true
+    let target = raw[0]
+    if (target.startsWith('$')) {
+      target = resolveAssignedTarget(command, target)
+      if (target === undefined) return true
+    }
+    if (SYSTEM_PATH_TARGET.test(target) && !/^\/dev\/null$/.test(target)) return true
+  }
+  // 命中都不指向系统路径时，还要按同一口径查残留的**真写目标**：
+  // `cp a /dev/disk0 2>/dev/null` 的唯一命中是 /dev/null，但 /dev/disk0 仍必须拦。
+  const residue = command.split('')
+  const wipe = new RegExp(re.source, re.flags.includes('g') ? re.flags : `${re.flags}g`)
+  for (let match = wipe.exec(command); match !== null; match = wipe.exec(command)) {
+    if (match[0] === '') {
+      wipe.lastIndex += 1
+      continue
+    }
+    for (let k = match.index; k < match.index + match[0].length; k += 1) residue[k] = ' '
+  }
+  return residueHasSystemPathWrite(residue.join(''))
+}
 
 function onlyDevNullRedirectHits(command, re) {
   if (typeof command !== 'string' || !(re instanceof RegExp)) return false
@@ -1093,7 +1192,7 @@ function onlyDevNullRedirectHits(command, re) {
     // 抹掉这处无害重定向，稍后检查命令里是否还残留别的系统路径。
     for (let k = match.index; k < match.index + match[0].length; k += 1) residue[k] = ' '
   }
-  if (hits === 0 || SYSTEM_PATH_TOKEN.test(residue.join(''))) return false
+  if (hits === 0 || residueHasSystemPathWrite(residue.join(''))) return false
   return true
 }
 
@@ -1131,9 +1230,13 @@ export function classifyShellCommand(command, danger = DANGER_PATTERNS, safe = S
     try {
       // 只读命令不再受**内置**模式约束（第一层）。
       if (readOnly && BUILTIN_PATTERN_IDS.has(id)) continue
-      // 唯一的窄豁免：system-path-write 的所有命中都是「重定向到 /dev/null」。
+      // 窄豁免：system-path-write 的命中全部是「重定向到 /dev/null」，或全部
+      // 都**不指向**系统路径（工作区写目标、被调用命令路径、引号内测试数据）。
       // 其余模式、其余目标、一切解析不确定的形态都走原来的判定（fail-closed）。
-      if (id === 'system-path-write' && onlyDevNullRedirectHits(command, re)) continue
+      if (id === 'system-path-write') {
+        if (onlyDevNullRedirectHits(command, re)) continue
+        if (!hasGenuineSystemPathWrite(command, re)) continue
+      }
       if (!TEXTUAL_PATTERN_IDS.has(id)) {
         if (re.test(command)) return id
         continue

@@ -1055,6 +1055,57 @@ test('F8 护栏：真管道、非数据引号内的 shell、普通 grep 模式�
   assert(classifyShellCommand(String.raw`grep -E 'foo|bar'`) === undefined, '纯只读的 grep 模式被误判')
 })
 
+// ── 13. system-path-write：工作区写目标 + 系统路径字面 ≠ 写系统路径 ────────────
+console.log('\n--- 13. system-path-write：两次实测误报 + 真写系统路径护栏 ---')
+
+// SPW-A：2026-12-08 盘点脚本（关键行逐字：变量赋值 / for 循环 / stat / anaconda3 绝对路径
+// 重定向到工作区 / 2>/dev/null）。`/bin/` 来自被**调用的命令路径**，`/dev/` 来自 stderr
+// 屏蔽，两者都不是写目标。
+const SPW_A = `set -e
+OUT=/Users/sugar/dsh-test/.devmode-review-tmp/inv2/jsonl
+ROOT=/Users/sugar/.dsh/sessions/--Users-sugar-dsh-test--
+mkdir -p "$OUT"
+for d in "$ROOT"/*/; do
+  n=$(basename "$d")
+  m=$(stat -f '%m' "$d")
+  for z in "$d"/*.zst; do
+    /Users/sugar/anaconda3/bin/zstd -dc "$z" > "$OUT/$n-$m.jsonl" 2>/dev/null
+  done
+done
+`
+
+// SPW-B：2026-12-08 纯函数测试探针。引号里的整段是**测试数据**（含 shebang、工具绝对路径、
+// sessions 路径与 2>/dev/null），node -e 只把它当字符串交给 classifyShellCommand，
+// shell 层面没有任何重定向或写 cmdlet。
+const SPW_B = `node --input-type=module -e "import { classifyShellCommand } from './presets/multitask/approval-gate.mjs'; const probe = '#!/bin/bash\\n/usr/bin/zstd -dc x > /Users/sugar/.dsh/sessions/x 2>/dev/null'; console.log(classifyShellCommand(probe))"`
+
+test('F9 盘点脚本：写目标在工作区，anaconda3/bin 与 2>/dev/null 不得误报', () => {
+  const textual = classifyShellCommand(SPW_A)
+  assert(textual === undefined, `文本层仍命中：${textual}`)
+  const gate = classifyExecution({ name: 'bash', arguments: { command: SPW_A } }, executionOptions(defaultTempRoots()))
+  assert(gate === undefined, `闸门层仍拦截：${gate && gate.pattern}`)
+})
+
+test('F10 纯函数探针：引号内 shebang / /usr/bin/zstd 测试数据不得误报', () => {
+  const textual = classifyShellCommand(SPW_B)
+  assert(textual === undefined, `文本层仍命中：${textual}`)
+  const gate = classifyExecution({ name: 'bash', arguments: { command: SPW_B } }, executionOptions(defaultTempRoots()))
+  assert(gate === undefined, `闸门层仍拦截：${gate && gate.pattern}`)
+})
+
+test('F11 护栏：真写系统路径/设备仍逐条命中（含无关的只读路径字面）', () => {
+  for (const command of [
+    'echo x > /etc/hosts',
+    'Set-Content /usr/local/etc/x.conf x',
+    'echo x > /dev/disk0',
+    'grep -rn /usr/bin/zstd src 2>/dev/null; echo x > /dev/disk0',
+    'cp a /dev/disk0 2>/dev/null',
+  ]) {
+    const hit = classifyShellCommand(command)
+    assert(hit === 'system-path-write', `${command} 期望 system-path-write，实际 ${hit}`)
+  }
+})
+
 // ── 汇总 ─────────────────────────────────────────────────────────────────────
 const failed = results.filter((r) => !r.ok)
 console.log(
