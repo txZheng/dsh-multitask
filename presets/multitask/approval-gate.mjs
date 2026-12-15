@@ -26,8 +26,8 @@
  * 审批面板（`ui-approval`）挂在 `conversation.composer` 上，而它只为**当前正在显示的
  * 那个会话**渲染：
  *
- *     const pendingInteraction = useSessionStatus((snapshot) =>
- *       sessionId === undefined ? undefined : snapshot.get(sessionId)?.pendingInteraction)
+ *     const pendingInteraction = uiSession.pendingInteractions.getSnapshot().get(sessionId)
+ *     // dsh-client-ui-session/lib/types/client/index.d.ts:142：HostObservable<ReadonlyMap<SessionId, SessionPendingInteraction>>
  *
  * 子代理会话在侧边栏**被隐藏**（`if (session.origin === "subagent") return false`），
  * 父行也**不聚合**子会话的待审状态（父行只读 `statuses.get(s.id)`）。所以「子会话自己

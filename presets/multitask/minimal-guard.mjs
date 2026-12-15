@@ -14,17 +14,15 @@
  *
  * ── 为什么是「自适应」而不是一张写死的名单 ───────────────────────────────────
  *
- * 不能把 `ssh_*` 直接写死：**没装 ssh 插件的部署**会在创建 minimal worker 时
- * **直接失败**（`tools.restrict()` 对**当前部署不存在**的名字会**抛错**，而它是在
- * 委派窗口里被调用的 —— 抛出来的表现是「委派功能坏了」，极难反查）。
- *
- * 本模块改用同仓 `coordinator-guard.mjs` 已验证的手法 —— **从该 scope 实际可见的
- * 工具集反推 deny**：
+ * 旧版不能把 `ssh_*` 直接写死：`tools.restrict()` 对**当前部署不存在**的名字会抛错。
+ * DSH 0.3.0-rc.2 改了契约 —— `deny` 接受任何名字（`dsh-tools/src/index.ts:267,283-295`），
+ * 所以写死名单本身已安全。本模块仍沿用**从该 scope 实际可见的工具集反推 deny**
+ * 的手法（与 `coordinator-guard.mjs` 同款）：
  *
  *     deny = 可见集 − 允许集
  *
- * 于是名单里每个名字都必然合法（它就是刚读出来的），`restrict()` 不会抛错；
- * 宿主或插件以后新增任何工具，默认对 minimal worker 关闭 —— **无需改这个文件**。
+ * 好处不变：宿主或插件以后新增任何工具，默认对 minimal worker 关闭 —— 无需改这个文件。
+ * 代价也可控：陈旧名字只是无效 deny，不会抛错。
  *
  * ── ⚠️ 自 DSH 0.2.1-rc.2 起，本模块是**唯一**一层收窄 ─────────────────────────
  *
@@ -66,20 +64,18 @@
  *
  * ── 如实写出的边界（别把它当成比实际更强的东西）─────────────────────────────
  *
- *   1. 本模块只读 `agent.ctx.tools.restrict` / `schemas` / `view`。若该部署的
- *      工具服务不暴露这些，收窄**装不上**（会响亮告警），此时 minimal worker
- *      **没有任何收窄**（静态那层已随上游删除）—— 这是本版本相对旧版本的**唯一退步**，
- *      必须让使用者看见。
+ *   1. 本模块只读 `agent.ctx.tools.restrict` / `getAll`。若该部署的工具服务不暴露
+ *      这两者，收窄**装不上**（会响亮告警），此时 minimal worker **没有任何收窄**
+ *      （静态那层已随上游删除）—— 必须让使用者看见。
  *   2. 触发点只有 `agent/created` + `agent/disposed`（卸限制）。**没有**自愈重算：
  *      若某个插件在 minimal worker 创建**之后**才注册一个全局变更类工具，
  *      那个工具不会被摘掉。这是有意的取舍 —— 代价是「会话中途热装插件」这一种
  *      假设性场景，收益是不为每个 worker 的每次工具调用都重扫一遍 session 事件。
- *   3. 子代理**自己 scope 上**注册的工具（例如委派运行时按需注册的
- *      `structured_output`）**不受任何 restriction 影响**：`dsh-tools` 的
- *      `view()` 把 own 层注册无条件放进可见面（`dsh-tools/lib/index.js:2975-2978`）。
- *      这是上游的设计（注释 `:2944-2949` 明说：过滤必须不能掐掉子代理作答所依赖的
- *      机制）。本模块因此**必须**把这些名字从 deny 里排除（它们不在
- *      `restrictableNames` 里，写进去会抛错）。
+ *   3. 子代理**自己 scope 上**注册的工具（例如 `structured_output`）**不受 restriction
+ *      影响**：0.3.0-rc.2 明写「the scope's own registrations and inclusions stay visible」
+ *      （`dsh-tools/lib/types/index.d.ts:113-123`）。写进 deny 不再抛错，但也不会消失；
+ *      传输名在 `CATALOG_EXEMPT` 里被排除，其余 own-scope 名字装完后按「仍在可见面」
+ *      记一条 scope-local 告警。
  *
  * @module dsh-multitask/presets/multitask/minimal-guard
  */
@@ -305,8 +301,9 @@ function isMinimalChild(agent) {
 /**
  * 读一个 agent scope 当前**可见**的工具名。
  *
- * 先试 agent 自己的 scoped 视图，再退回全局注册表 —— 与 `coordinator-guard.mjs` 的
- * `visibleToolNames()` 同款容错写法（某些瘦身部署/测试桩只提供其中一个）。
+ * 0.3.0-rc.2 唯一公开面是 `tools.getAll(scope)`（native 根列可见注册项，PTC 根只有
+ * `run_code`）；`schemas()` / `sdkSchemas()` / `view()` 已移除。先试 agent 自己的
+ * scoped 服务，再退回全局注册表，兼容只提供其中一个的测试桩。
  *
  * @param ctx - 插件上下文（用来兜底取全局 tools 服务）。
  * @param agent - 目标 agent。
@@ -324,62 +321,22 @@ function visibleToolNames(ctx, agent) {
   }
 
   for (const tools of candidates) {
-    for (const method of ['schemas', 'sdkSchemas']) {
-      if (typeof tools?.[method] !== 'function') continue
-      try {
-        const schemas = tools[method](agent)
-        if (!Array.isArray(schemas)) continue
-        const names = []
-        for (const schema of schemas) {
-          const toolName = schema?.name
-          if (typeof toolName !== 'string' || toolName === '') continue
-          names.push(toolName)
-        }
-        if (names.length > 0) return names
-      } catch {
-        // 换下一个来源；读不到不是致命错误。
+    if (typeof tools?.getAll !== 'function') continue
+    try {
+      const definitions = tools.getAll(agent)
+      if (!Array.isArray(definitions)) continue
+      const names = []
+      for (const definition of definitions) {
+        const toolName = definition?.name
+        if (typeof toolName !== 'string' || toolName === '') continue
+        names.push(toolName)
       }
+      if (names.length > 0) return names
+    } catch {
+      // 换下一个来源；读不到不是致命错误。
     }
   }
   return []
-}
-
-/**
- * 读该 scope 里**可以被 restrict 的**工具名集合。
- *
- * ⚠️ 这一步不是优化，是**防抛错**。`dsh-tools` 的 `view()`（`:2959-2985`）里，
- * 可见面由两部分拼成，但只有一部分是可限制的：
- *
- *     for (const [name, definition] of inherited) {          // 继承面（全局 + 祖先）
- *       restrictableNames.add(name)                            // ← 只有这些可 restrict
- *       if (layers.every((layer) => layer.admits(name))) visible.set(name, definition)
- *     }
- *     if (own !== void 0) for (const … of own.tools.entries()) {  // **自己 scope** 的注册
- *       visible.set(name, definition)                          // ← 进 visible，但**不进**
- *     }                                                        //   restrictableNames
- *
- * 而 `restrict()` 是拿 `restrictableNames` 校验的（`:2906-2908`），名字不在里面就抛
- * `names unknown global tool …`。子代理**自己 scope** 上会注册 `structured_output`
- * （`dsh-subagent-in-process-driver/lib/index.js:55` 的 `childCtx.tools.register`），
- * 它会出现在 `schemas()` 里却不可 restrict —— 照抄「可见集 − 允许集」就会**抛错**。
- *
- * 所以：拿得到这个集合就据它裁剪；拿不到（服务的形状不同）返回 undefined，
- * 表示「不知道，不能据此裁剪」，由调用方继续走并在抛错时响亮告警。
- *
- * @param tools - 候选工具服务对象。
- * @param agent - 目标 agent。
- * @returns 可限制名字的 Set，或 undefined（读不到）。
- */
-function restrictableNameSet(tools, agent) {
-  if (typeof tools?.view !== 'function') return undefined
-  try {
-    const view = tools.view(agent)
-    const names = view?.restrictableNames
-    if (names === undefined || names === null) return undefined
-    return new Set(names)
-  } catch {
-    return undefined
-  }
 }
 
 /**
@@ -402,12 +359,9 @@ const CATALOG_EXEMPT = ['run_code', 'structured_output']
  *
  * ── 为什么需要它：`restrict()` 有一条**结构上**够不到的地带 ────────────────
  *
- * `tools.restrict()` 只认**继承面**的名字：`dsh-tools` 的 `view()` 里，
- * `inherited` 才进 `restrictableNames`，而**注册在该 agent 自己 scope 上**的名字
- * 只进 `visible`、**不进** `restrictableNames` —— 写进 deny 会直接抛
- * `names unknown global tool`。
- *
- * 于是凡是「按 agent 单独安装」的工具，本模块的差分逻辑**永远摘不掉**。
+ * restriction 只作用于**继承面**（`dsh-tools/lib/types/index.d.ts:113-123`），
+ * 注册在该 agent 自己 scope 上的名字写进 deny 不再抛错，但**仍然可见**。
+ * 于是凡是「按 agent 单独安装」的工具，本模块的 restrict 差分逻辑**永远摘不掉**。
  *
  * ⚠️ **这里记一段历史，因为它是本层存在的直接来由，而它的触发条件已经消失：**
  * 当初实测到的正是这一类 —— `subagent` / `subagent_ptc` / `subagent_minimal` 三行设了
@@ -428,10 +382,15 @@ const CATALOG_EXEMPT = ['run_code', 'structured_output']
  *
  * ── 为什么在组装瀑布上做，以及为什么它**不是**安全边界 ──────────────────────
  *
- * `assembly.tools` 正是喂给请求的那一份（`dsh-agent-loop` 的
- * `buildRequest(config, preparedCall, assembly.tools, …)`），也是模型唯一能看到
- * 工具目录的地方；`approval-gate.mjs` 早就用同一个瀑布改 `assembly.contexts`，
- * 这里是同一手法的第二个用例。
+ * 旧宿主里 `assembly.tools` 正是喂给请求的那一份，也是模型唯一能看到工具目录的
+ * 地方；`approval-gate.mjs` 用同一个瀑布改 `assembly.contexts`，这里是同一手法。
+ *
+ * ⚠️ 0.3.0-rc.2 边界：`system-prompt/assemble` 的载荷改为 `PromptPresentation`
+ * （sections/contexts/variables），工具由 provider 持有、不参与瀑布
+ * （`dsh-system-prompt/lib/types/index.d.ts:16-32,129-161`）。本层在新版宿主上是
+ * **no-op**：按 agent 单独安装的工具若不在允许集里，仍会出现在模型目录里。
+ * 保留它只为兼容旧宿主与测试桩；这一层从来不是安全边界（见下），但这条一致性
+ * 保证在新版确实退步，需要实机确认影响。
  *
  * ⚠️ **它只改「模型看到什么」，不改「能不能调」。** 真正的执行拦截仍然是
  * `maxDepth`（minimal worker 的深度是 1，再往下派会撞
@@ -633,7 +592,6 @@ export function apply(ctx, config) {
       return
     }
 
-    const restrictable = restrictableNameSet(tools, agent)
     /** 「允许集」= 保留名单 + harness 内部传输名。目录过滤与 `deny` 都由它推导。 */
     const allowed = new Set([...keep, ...CATALOG_EXEMPT])
     const deny = []
@@ -641,19 +599,18 @@ export function apply(ctx, config) {
     for (const toolName of visible) {
       if (seen.has(toolName)) continue
       seen.add(toolName)
-      // `run_code` / `structured_output`：harness 内部传输名，出现在 allow/deny 里
-      // `restrict()` 一律抛错，且滤掉它们会让结构化返回这类能力失效。
+      // `run_code` / `structured_output`：harness 内部传输名。`run_code` 出现在 deny
+      // 里会让 restrict() 抛错；滤掉它们也会让结构化返回这类能力失效。
       if (CATALOG_EXEMPT.includes(toolName)) continue
-      // 不在 restrictableNames 里的名字（按 agent 单独安装的那些）**不能**被 restrict
-      // —— 写进 deny 会抛 `names unknown global tool`。它们只能靠下面的目录级过滤处理。
-      if (restrictable !== undefined && !restrictable.has(toolName)) continue
       if (keep.has(toolName)) continue
+      // 0.3.0-rc.2 的 deny 接受任何名字（含 own-scope / 未知名字），不再需要先过滤。
       deny.push(toolName)
     }
 
     // ── 目录级过滤：补上 `restrict()` **结构上**够不到的那一类 ────────────────
-    // 见 `withoutUnlistedTools()` 的注释：按 agent 单独安装的工具不在
-    // `restrictableNames` 里，deny 永远摘不掉它们（实测的三个委派工具就是这一类）。
+    // 见 `withoutUnlistedTools()` 的注释：按 agent 单独安装的工具属于 own 面，
+    // deny 永远摘不掉它们。新版宿主上这层是 no-op（见那里的 0.3.0 边界说明），
+    // 但旧宿主 / 测试桩仍靠它，因此必须保留。
     // ⚠️ 必须在下面 `deny.length === 0` 的早退**之前**装 —— 否则「目录里刚好只剩
     // 这一类」时会被整个跳过，而那正是本轮实测命中的情形。
     const catalogEngaged = engageCatalogFilter(agent, allowed)
@@ -685,15 +642,23 @@ export function apply(ctx, config) {
           `${catalogEngaged ? ' (plus a catalog-level filter for tools that cannot be restricted)' : ''}`,
       )
     } catch (error) {
-      // 走到这里说明 deny 里混进了注册表不认识的名字 —— 也就是上面那次可见面读取
-      // 与这次施加之间发生了 roster 竞态。必须报出来，且**不重试、不降级**：
-      // 少摘的工具不会因此被摘掉，但没有偷偷放宽任何东西（静态层仍在）。
+      // 0.3.0-rc.2 的 deny 不再因未知名字抛错；仍抛的是空 filter / run_code / 未 scoped ctx、
+      // 或读取服务时的竞态。必须报出来，且**不重试、不降级**。
       warn(
         `engaging the read-only restriction failed: ${error instanceof Error ? error.message : String(error)} — ` +
           'that worker keeps every tool the composition registered. There is no static tool filter behind this ' +
           'module — DSH 0.2.1-rc.2 removed the delegation row\'s toolFilter field. ' +
           '[MINIMAL-NARROW-SKIPPED reason=restrict-threw]',
       )
+      return
+    }
+
+    // own-scope 的名字写进 deny 也不消失：装完后再读一次，把仍在可见面里的记一条，
+    // 否则「为什么它还看得见」在日志里无从查起。
+    const after = visibleToolNames(ctx, agent)
+    const unpickable = deny.filter((name) => after.includes(name))
+    if (unpickable.length > 0) {
+      warn(`these tool(s) are registered in this worker's own scope (scope-local), so tools.restrict() cannot remove them and they stay visible: ${[...unpickable].sort().join(', ')}`)
     }
   }
 

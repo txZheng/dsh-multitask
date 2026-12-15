@@ -14,6 +14,10 @@
  * 桩必须复刻的两条宿主契约（缺陷成立的前提）：
  *   · `tools.restrict({ deny })` 在返回前同步 emit `tools/change`；
  *   · 它返回的 disposer 被调用时也同步 emit `tools/change`。
+ *
+ * 0.3.0-rc.2 工具面：`getAll(scope)` 列出限制后的可见条目，`restrict({ deny })` 接受
+ * 任意名字；own-scope（`state.scopeLocal`）的名字写进 deny 后仍在 getAll 里可见。
+ * 旧桩的 `schemas()` / `view().restrictableNames` 已按新版形状替换。
  * 熔断 CAP = 10N + 100：自打广播超限就停发并置 overflow（旧代码在 N=12 上根本跑不完）。
  *
  * 用法：
@@ -100,13 +104,14 @@ function fire(state) {
 /** 一个会「真的变窄」的 scoped 工具面：装/卸都同步 emit `tools/change`。 */
 function makeSurface(state) {
   const rec = { active: [], restrict: 0, dispose: 0, throwNext: false, throwOnRestrictRead: false }
+  const own = new Set(state.scopeLocal ?? [])
   const restrictTool = ({ deny }) => {
     state.restrictCalls += 1
     rec.restrict += 1
-    // 用例 5：模拟 roster 竞态 —— `restrict()` 对未知名字抛错（宿主契约）。
+    // 用例 5：模拟一次真实故障（新版不再因未知名字抛错，但 restrict 仍可能抛）。
     if (rec.throwNext) {
       rec.throwNext = false
-      throw new Error('tools.restrict() names unknown global tool "ghost_tool"')
+      throw new Error('simulated roster race')
     }
     const entry = { deny: new Set(deny), disposed: false }
     rec.active.push(entry)
@@ -121,10 +126,10 @@ function makeSurface(state) {
   }
   const surface = {
     rec,
-    schemas() {
+    getAll() {
       const denied = new Set()
       for (const r of rec.active) if (!r.disposed) for (const n of r.deny) denied.add(n)
-      return state.roster.filter((n) => !denied.has(n)).map((name) => ({ name }))
+      return state.roster.filter((n) => !denied.has(n) || own.has(n)).map((name) => ({ name }))
     },
     /** 未 dispose 的记录 = 当前真的生效着的限制（用来断言「账」写成什么样）。 */
     live() {
@@ -146,9 +151,12 @@ function makeSurface(state) {
       return restrictTool
     },
   })
-  // `view()` 只在需要快路的世界里提供 —— 去掉它就是「旧宿主 / 测试桩」那种慢路。
-  // `state.restrictable` 给出时用它（用例 8 要「可见面 ≠ 可摘面」），否则与 roster 一致。
-  if (state.view) surface.view = () => ({ restrictableNames: new Set(state.restrictable ?? state.roster) })
+  // 仅供 --prove 的旧守卫快照（它仍读 schemas() / view()）。正向用例不提供这两者：
+  // 一旦当前守卫回退到旧 API，正向用例必须立刻失败。
+  if (state.legacy) {
+    surface.schemas = () => surface.getAll()
+    surface.view = () => ({ restrictableNames: state.roster.filter((name) => !own.has(name)) })
+  }
   return surface
 }
 
@@ -200,14 +208,13 @@ function makeAgent(state, id, header) {
 /**
  * 建一个独立世界：apply 一次守卫，然后按宿主的方式逐个 emit `agent/created` 装填 N 个协调者。
  *
- * @param restrictable - 可选：`view().restrictableNames` 的自定义取值。缺省 = 整个 roster
- *   （即「可见面 == 可摘面」）。给出时用来造「可见面里有、可摘面里没有」的名字。
+ * @param scopeLocal - 可选：own-scope 名字（写进 deny 后仍在 getAll 里可见）。
  */
-function boot(mod, { n, view = true, restrictable }) {
+function boot(mod, { n, scopeLocal = [], legacy = false }) {
   const state = {
     n,
-    view,
-    restrictable,
+    scopeLocal,
+    legacy,
     cap: capOf(n),
     roster: [...FULL],
     emit: 0,
@@ -356,17 +363,19 @@ if (!stopNow) {
     return `子代理 restrict=0，其它 ${n} 个 agent dispose 增量 0，emit=0`
   })
 
-  // 用例 5：fail-open —— 慢路照样装；装失败不留账，下一个窗口能补上。
-  await test('T5 fail-open：无 view() 走慢路仍装；restrict 抛错不写账，下一次 post-execute 重装成功', () => {
+  // 用例 5：fail-open —— 装失败不留账，下一个窗口能补上。
+  await test('T5 fail-open：restrict 抛错不写账，下一次 post-execute 重装成功', () => {
     const n = 3
-    const { state, ctx, agents } = boot(mod, { n, view: false })
-    assert(state.fill.restrict >= n, `慢路在装填期应装上（≥${n} 次 restrict），实际 ${state.fill.restrict}`)
+    const { state, ctx, agents } = boot(mod, { n })
+    assert(state.fill.restrict >= n, `装填期应装上（≥${n} 次 restrict），实际 ${state.fill.restrict}`)
 
     const victim = agents[0]
     assert(victim.surface.live().length === 1, `先决条件：${victim.id} 应有 1 条生效限制，实际 ${victim.surface.live().length}`)
 
-    // ① 让它的下一次 restrict 抛错（roster 竞态的形态）。
+    // ① 让它的下一次 restrict 抛错。新版目标未变时零调用，所以必须先让工具面变化，
+    // 才会真正走到 restrict —— 这比旧桩的「随便发动一次」更接近真实故障窗口。
     victim.surface.rec.throwNext = true
+    state.roster.push('race_tool')
     reset(state)
     postExecute(ctx, victim)
 
@@ -382,9 +391,9 @@ if (!stopNow) {
 
     assert(victim.surface.live().length === 1, `下一个窗口应重装成功，实际生效限制 ${victim.surface.live().length}`)
     const deny = victim.surface.live()[0].deny
-    assert(deny.has('write') && deny.has('pwsh'), '重装后的 deny 应含 write / pwsh')
+    assert(deny.has('write') && deny.has('pwsh') && deny.has('race_tool'), '重装后的 deny 应含 write / pwsh / race_tool')
     assert(victim.surface.rec.restrict >= 2, `restrict 应被再调一次，实际 ${victim.surface.rec.restrict}`)
-    return `慢路装填 restrict=${state.fill.restrict}；抛错后 0 条生效限制 → 下一个窗口重装 1 条（deny=${deny.size}）`
+    return `装填 restrict=${state.fill.restrict}；抛错后 0 条生效限制 → 下一个窗口重装 1 条（deny=${deny.size}）`
   })
 
   // 用例 6：不许有闸门未收敛的噪声（那说明「零调用」没做到，只是被闸门压住了）。
@@ -408,39 +417,37 @@ if (!stopNow) {
     return `warn 共 ${state.warn.length} 条，无 UNSETTLED；restrict=0 dispose=0 emit=0`
   })
 
-  // 用例 8：快路的 unpickable 判据必须与慢路一致 —— 只报「本想摘却摘不掉」的名字。
+  // 用例 8：只报「本想摘却仍在可见面里」的名字。
   //
   // 两条子用例合起来证明谓词的两条腿都在：
-  //   ① keep 类（own-scope 的 `list_agents`）在可见面里、却不在可摘面里 ⇒ **不许**报
-  //      （旧判据只看「可摘面里没有」，会把它当假警报出来，误导取证）；
-  //   ② deny 类（`write`）在可见面里、却不在可摘面里 ⇒ **必须**报
-  //      （只加了 keep 这条腿、把整类都吞掉的实现会红在这里）。
-  await test('T8 快路判据：keep 类不在可摘面 ⇒ 不报 scope-local；deny 类不在可摘面 ⇒ 必须报', () => {
+  //   ① keep 类（own-scope 的 `list_agents`）在可见面里，但本来就要留 ⇒ **不许**报；
+  //   ② deny 类（`write`）写进 deny 后仍在可见面里 ⇒ **必须**报
+  //      （把整类都吞掉的实现会红在这里）。
+  await test('T8 判据：keep 类不报 scope-local；deny 类在 deny 后仍可见 ⇒ 必须报', () => {
     const saidScopeLocal = (state) => state.warn.filter((m) => m.includes('scope-local'))
 
-    // ① keep 侧：`list_agents` 是可摘面里**没有**的 keep 名字（模拟注册在 own scope 上）。
-    const keepCase = boot(mod, { n: 1, restrictable: FULL.filter((name) => name !== 'list_agents') })
+    // ① keep 侧：`list_agents` 是 keep 名字（模拟注册在 own scope 上）。
+    const keepCase = boot(mod, { n: 1, scopeLocal: ['list_agents'] })
     const keepWarns = saidScopeLocal(keepCase.state)
     assert(
       keepCase.state.fill.restrict === 1,
-      `先决条件：这条世界必须真的走快路并装上限制，实际 restrict=${keepCase.state.fill.restrict}`,
+      `先决条件：这条世界必须真的装上限制，实际 restrict=${keepCase.state.fill.restrict}`,
     )
     assert(
       keepWarns.length === 0,
-      `keep 类名字不在 restrictableNames 里时**不该**报 scope-local（它本来就要留着），` +
-        `实际报了 ${keepWarns.length} 条：${keepWarns.join(' | ')}`,
+      `keep 类名字本来就要留着，**不该**报 scope-local，实际报了 ${keepWarns.length} 条：${keepWarns.join(' | ')}`,
     )
 
-    // ② deny 侧：`write` 既不在 keep 里、也不在可摘面里 —— 这才是真正摘不掉的那一个。
-    const denyCase = boot(mod, { n: 1, restrictable: FULL.filter((name) => name !== 'write') })
+    // ② deny 侧：`write` 不在 keep 里，写进 deny 后仍可见 —— 真正摘不掉的那一个。
+    const denyCase = boot(mod, { n: 1, scopeLocal: ['write'] })
     const denyWarns = saidScopeLocal(denyCase.state)
     assert(
       denyCase.state.fill.restrict === 1,
-      `先决条件：这条世界必须真的走快路并装上限制，实际 restrict=${denyCase.state.fill.restrict}`,
+      `先决条件：这条世界必须真的装上限制，实际 restrict=${denyCase.state.fill.restrict}`,
     )
     assert(
       denyWarns.length === 1,
-      `deny 类名字（write）不在 restrictableNames 里时**必须**报一条 scope-local，实际 ${denyWarns.length} 条`,
+      `deny 类名字（write）摘不掉时**必须**报一条 scope-local，实际 ${denyWarns.length} 条`,
     )
     assert(
       denyWarns[0].includes('write'),
@@ -544,7 +551,7 @@ if (PROVE) {
     }
     const prefixNs = await import(pathToFileURL(fixture).href)
     const prefixMod = typeof prefixNs.default?.apply === 'function' ? prefixNs.default : prefixNs
-    const { state, ctx } = boot(prefixMod, { n: 12 })
+    const { state, ctx } = boot(prefixMod, { n: 12, legacy: true })
     assert(state.fill.restrict >= 12, `先决条件：修复前的守卫装填期也应装上，实际 ${state.fill.restrict}`)
 
     reset(state)

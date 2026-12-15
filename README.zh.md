@@ -14,7 +14,7 @@
   <a href="https://www.npmjs.com/package/dsh-multitask"><img src="https://img.shields.io/npm/v/dsh-multitask.svg" alt="npm 版本"></a>
   <a href="https://www.npmjs.com/package/dsh-multitask"><img src="https://img.shields.io/npm/dm/dsh-multitask.svg" alt="npm 下载量"></a>
   <img src="https://img.shields.io/badge/许可证-MIT-blue.svg" alt="许可证 MIT">
-  <img src="https://img.shields.io/badge/DSH-%3E%3D0.2.0--rc.1-6f42c1.svg" alt="DSH &gt;= 0.2.0-rc.1">
+  <img src="https://img.shields.io/badge/DSH-%3E%3D0.3.0--rc.2-6f42c1.svg" alt="DSH &gt;= 0.3.0-rc.2">
   <img src="https://img.shields.io/badge/node-%3E%3D20-339933.svg" alt="Node &gt;= 20">
   <img src="https://img.shields.io/badge/运行时依赖-0-brightgreen.svg" alt="零运行时依赖">
   <a href="https://github.com/Senguk520/dsh-multitask/stargazers"><img src="https://img.shields.io/github/stars/Senguk520/dsh-multitask.svg" alt="GitHub Star"></a>

@@ -6,12 +6,12 @@
  * `minimal-guard.mjs` 要把 `subagent_minimal` 收窄成真只读。它用
  * `deny = 可见集 − 允许集` 调 `tools.restrict()`，但那条路**结构上够不到一类工具**：
  *
- *   `tools.restrict()` 只认**继承面**的名字。`dsh-tools` 的 `view()` 里，
- *   `inherited` 才进 `restrictableNames`，而**注册在该 agent 自己 scope 上**的名字
- *   只进 `visible`、不进 `restrictableNames` —— 写进 deny 会抛
- *   `names unknown global tool`。
+ *   restriction 只作用于**继承面**（`dsh-tools/lib/types/index.d.ts:113-123`）：
+ *   注册在该 agent 自己 scope 上的名字写进 deny 也不消失。0.3.0-rc.2 的 deny
+ *   接受这些名字、不再抛 `unknown global tool`，所以它们会进 deny 但仍可见。
  *
- * 于是「按 agent 单独安装」的工具永远摘不掉。实测命中的正是这一类：
+ * 于是「按 agent 单独安装」的工具永远摘不掉（旧版甚至会让整条 restrict 抛错）。
+ * 实测命中的正是这一类：
  * `subagent` / `subagent_ptc` / `subagent_minimal` 三行设了
  * `modelSelectionSettings: true`，那个开关让 `dsh-tool-subagent` 改为逐 agent
  * `installScoped`（注册到该 agent 自己的 ctx），于是它们留在 minimal worker 的
@@ -29,9 +29,9 @@
  *   - 目录过滤改的是 **`assembly.tools`**（模型能看到的那份 schema 数组），
  *     专门补上 restriction 够不到的那一类。
  *
- * 所以 C2 那条用例**刻意断言 `deny` 里没有那三个委派工具** —— 那正是
- * 「目录过滤是承重的、不是冗余」的证据。若哪天上游让它们变得可 restrict，
- * 这条会红，提醒把重复的那半边收掉。
+ * 所以 C1 那条用例**刻意断言外来工具虽然在 deny 里、却仍在 getAll 的可见面里** ——
+ * 那正是「目录过滤是承重的、不是冗余」的证据。若哪天上游让 own-scope 工具也能
+ * 被 restrict 摘掉，这条会红，提醒把重复的那半边收掉。
  *
  * ⚠️ 这不是安全边界。真正的拦截是 `maxDepth`（minimal worker 深度为 1，
  * 再往下派会撞 `Error: subagent depth 2 exceeds maxDepth 1`）与静态 `toolFilter`。
@@ -122,7 +122,7 @@ const CHILD_OWN = ['structured_output']
 
 /**
  * 本 composition 的**四条委派行**。移除 `modelSelectionSettings` 之后它们都走全局注册，
- * 因而都进了 `restrictableNames`、能被 `restrict()` 摘掉。
+ * 属于继承面，能被 `restrict()` 摘掉。
  */
 const DELEGATION_TOOLS = ['subagent', 'subagent_fork', 'subagent_ptc', 'subagent_minimal']
 
@@ -136,24 +136,37 @@ const DELEGATION_TOOLS = ['subagent', 'subagent_fork', 'subagent_ptc', 'subagent
  */
 const PER_AGENT_LEAK = 'some_plugin_per_agent_tool'
 
-/** 假注册表：区分「继承面」与「自己 scope」，并按真实规则拒绝不可 restrict 的名字。 */
+/**
+ * 假注册表：按 0.3.0-rc.2 形状实现 `getAll()` 与 `restrict({ deny })`。
+ * own-scope（`ownNames`）名字写进 deny 后仍在 getAll 里可见；restrict 不再抛未知名字。
+ */
 function makeSurface(names = FULL_ROSTER, nonRestrictable = CHILD_OWN) {
   const restricted = []
-  const restrictable = names.filter((n) => !nonRestrictable.includes(n))
-  return {
+  const active = []
+  const denied = new Set()
+  const surface = {
     restricted,
-    schemas: () => names.map((name) => ({ name })),
-    view: () => ({ restrictableNames: restrictable }),
+    baseNames: names,
+    extraNames: [],
+    ownNames: new Set(nonRestrictable),
+    getAll() {
+      const all = [...surface.baseNames, ...surface.extraNames]
+      return all.filter((name) => !denied.has(name) || surface.ownNames.has(name)).map((name) => ({ name }))
+    },
     restrict({ deny }) {
-      const unknown = deny.filter((n) => !restrictable.includes(n))
-      if (unknown.length > 0) {
-        // 与上游逐字同形：这正是「把自己 scope 的名字写进 deny」的后果。
-        throw new Error(`tools.restrict() names unknown global tool "${unknown[0]}"`)
-      }
       restricted.push([...deny].sort())
-      return () => {}
+      const entry = { deny: new Set(deny), disposed: false }
+      active.push(entry)
+      for (const name of deny) denied.add(name)
+      return () => {
+        entry.disposed = true
+        for (const name of deny) {
+          if (!active.some((r) => !r.disposed && r.deny.has(name))) denied.delete(name)
+        }
+      }
     },
   }
+  return surface
 }
 
 /**
@@ -246,8 +259,8 @@ test('C1 ★ 一个「别的插件按 agent 单独安装」的工具被目录过
   const ctx = boot(mod)
   const worker = fakeWorker('w1')
   // roster 里加一个**不可 restrict** 的外来工具：这正是目录过滤存在的理由。
-  worker.surface.schemas = () => toolsOf([...FULL_ROSTER, PER_AGENT_LEAK])
-  worker.surface.view = () => ({ restrictableNames: [...FULL_ROSTER].filter((n) => n !== PER_AGENT_LEAK) })
+  worker.surface.extraNames = [PER_AGENT_LEAK]
+  worker.surface.ownNames = new Set([...CHILD_OWN, PER_AGENT_LEAK])
   ctx.emit('agent/created', { agent: worker.agent })
 
   // 前提：继承面那半边确实生效了（否则下面的断言会在错误的前提下通过）。
@@ -264,10 +277,14 @@ test('C1 ★ 一个「别的插件按 agent 单独安装」的工具被目录过
     !kept.includes(PER_AGENT_LEAK),
     `${PER_AGENT_LEAK} 必须从目录里消失（它不可 restrict，只有目录过滤能摘掉它），实际仍在：${kept.join(', ')}`,
   )
-  // 同时确认它**没有**进 deny —— 进了就会让 `restrict()` 抛错。
+  // 新版 deny 接受 own-scope 名字：它会进 deny、但仍然可见（目录过滤负责藏它）。
   assert(
-    !worker.surface.restricted.flat().includes(PER_AGENT_LEAK),
-    `${PER_AGENT_LEAK} 出现在了 deny 里 —— 那会让 restrict() 抛 unknown global tool`,
+    worker.surface.restricted.flat().includes(PER_AGENT_LEAK),
+    `${PER_AGENT_LEAK} 应原样进 deny（0.3.0-rc.2 不因 own-scope 抛错）`,
+  )
+  assert(
+    worker.surface.getAll().some((t) => t.name === PER_AGENT_LEAK),
+    `${PER_AGENT_LEAK} 写进 deny 后仍应可见 —— 这正是目录过滤必须保留的理由`,
   )
 })
 
@@ -278,7 +295,7 @@ test('C2 ★ 四条委派工具现在**由 restrict() 摘掉**（开关移除后
 
   const deny = worker.surface.restricted.flat()
   // 这是本轮**行为变化**的核心：移除 `modelSelectionSettings` 让委派工具回到全局注册，
-  // 于是它们进了 `restrictableNames`、能被 `restrict()` 摘掉 —— 而不再需要靠目录过滤兜。
+  // 于是它们属于继承面、能被 `restrict()` 摘掉 —— 而不再需要靠目录过滤兜。
   for (const tool of DELEGATION_TOOLS) {
     assert(
       deny.includes(tool),
@@ -371,11 +388,12 @@ test('C7 目录过滤生效但继承面无可摘项时，也照样装上（不�
   const ctx = boot(mod)
   const worker = fakeWorker('w7')
   // 只留一个**不可 restrict** 的外来工具 + 一个允许集成员。
-  worker.surface.schemas = () => toolsOf(['read', PER_AGENT_LEAK])
-  worker.surface.view = () => ({ restrictableNames: ['read'] })
+  worker.surface.baseNames = ['read']
+  worker.surface.extraNames = [PER_AGENT_LEAK]
+  worker.surface.ownNames = new Set([PER_AGENT_LEAK])
   ctx.emit('agent/created', { agent: worker.agent })
 
-  assert(worker.surface.restricted.length === 0, '这些名字都不可 restrict，deny 应当为空')
+  assert(worker.surface.restricted.flat().includes(PER_AGENT_LEAK), 'own-scope 名字应原样进 deny（不再因未知名字抛错）')
   assert(worker.listenerCount('system-prompt/assemble') === 1, 'deny 为空也必须装上目录过滤器')
 
   const outs = await worker.assembleTools({ tools: toolsOf(['read', PER_AGENT_LEAK]) })
@@ -390,8 +408,8 @@ test('L1 ★ 目录过滤只在第一次真的滤掉东西时记一条 info（�
   const ctx = boot(mod)
   const worker = fakeWorker('l1')
   const roster = [...FULL_ROSTER, PER_AGENT_LEAK]
-  worker.surface.schemas = () => toolsOf(roster)
-  worker.surface.view = () => ({ restrictableNames: [...FULL_ROSTER].filter((n) => n !== PER_AGENT_LEAK) })
+  worker.surface.extraNames = [PER_AGENT_LEAK]
+  worker.surface.ownNames = new Set([...CHILD_OWN, PER_AGENT_LEAK])
   ctx.emit('agent/created', { agent: worker.agent })
 
   await worker.assembleTools({ tools: toolsOf(roster) })
@@ -469,8 +487,8 @@ console.log('\n--- D. 判别力：把目录过滤拿掉，C1 必须变红 ---')
       const worker = fakeWorker('broken')
       // 与 C1 同样的形状：roster 里带一个不可 restrict 的外来工具。
       const roster = [...FULL_ROSTER, PER_AGENT_LEAK]
-      worker.surface.schemas = () => toolsOf(roster)
-      worker.surface.view = () => ({ restrictableNames: [...FULL_ROSTER].filter((n) => n !== PER_AGENT_LEAK) })
+      worker.surface.extraNames = [PER_AGENT_LEAK]
+      worker.surface.ownNames = new Set([...CHILD_OWN, PER_AGENT_LEAK])
       ctx.emit('agent/created', { agent: worker.agent })
 
       // 没有目录过滤这一层时：处理器根本不注册，目录就是未过滤的那一份，

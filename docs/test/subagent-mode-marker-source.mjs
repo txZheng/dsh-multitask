@@ -88,8 +88,7 @@ function fakeChild(options = {}) {
   ]
   const surface = {
     engaged,
-    schemas: () => ALL.filter((n) => !denied.has(n)).map((name) => ({ name })),
-    view: () => ({ restrictableNames: ALL.filter((n) => n !== 'structured_output') }),
+    getAll: () => ALL.filter((n) => !denied.has(n)).map((name) => ({ name })),
     restrict({ deny }) {
       for (const n of deny) denied.add(n)
       engaged.push([...deny].sort())

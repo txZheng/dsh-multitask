@@ -20,9 +20,9 @@
  *   1. **只摘必然失败的。** 判据是「拿掉它会不会让 worker 少干成一件事」。
  *      `interrupt_agent` / `send_message` / `list_agents` 同样没什么用，但不属于
  *      「必然被拒」，写进来就变成用一个猜测换 token —— 所以本文件反向钉住它们必须在。
- *   2. **不能抛错。** 上游删除 `toolFilter` 的教训：写死的名字在别的部署里可能不存在，
- *      而 `restrict()` 对不存在的名字抛错，且它在委派窗口里被调用 —— 抛出来表现为
- *      「委派功能坏了」。所以 `deny` 必须是「黑名单 ∩ 可见集」。
+ *   2. **不能抛错。** 0.3.0-rc.2 的 `restrict({ deny })` 接受任何名字（含当前部署没有的），
+ *      只对 `run_code`、空 filter、未 scoped 的 ctx 抛错。所以黑名单可以原样下发；
+ *      W3 钉住「缺席名字进 deny 也不抛错且无告警」这条新契约。
  *   3. **不碰协调者、不碰 minimal。** 协调者归 `coordinator-guard`，minimal 归
  *      `minimal-guard`（白名单里本来就没有委派工具）。
  *
@@ -111,27 +111,36 @@ function assert(cond, message) {
 // ── 替身 ─────────────────────────────────────────────────────────────────────
 
 /**
- * 假工具注册表：区分「继承面」与「自己 scope」，并按真实规则拒绝不可 restrict 的名字。
+ * 假工具注册表：按 0.3.0-rc.2 的形状实现 `getAll(scope)` 与 `restrict({ deny })`。
+ *
+ * `restrict` 接受任意 deny 名字（不再因未知 / own-scope 抛错）；`getAll` 反映限制后的
+ * 可见面，但 own-scope（`nonRestrictable`）的名字写进 deny 后仍可见 —— 与新版
+ * "the scope's own registrations and inclusions stay visible" 一致。
  *
  * @param names - 可见的工具名。
- * @param nonRestrictable - 其中不可 restrict 的那些。
+ * @param nonRestrictable - 其中 own-scope（restrict 够不到）的那些。
  * @returns 假 surface。
  */
 function makeSurface(names = FULL_ROSTER, nonRestrictable = []) {
   const restricted = []
-  const restrictable = names.filter((n) => !nonRestrictable.includes(n))
+  const active = []
+  const denied = new Set()
   return {
     restricted,
-    schemas: () => names.map((name) => ({ name })),
-    view: () => ({ restrictableNames: restrictable }),
+    getAll() {
+      return names.filter((name) => !denied.has(name) || nonRestrictable.includes(name)).map((name) => ({ name }))
+    },
     restrict({ deny }) {
-      const unknown = deny.filter((n) => !restrictable.includes(n))
-      if (unknown.length > 0) {
-        // 与上游逐字同形：这正是「把自己 scope 的名字写进 deny」的后果。
-        throw new Error(`tools.restrict() names unknown global tool "${unknown[0]}"`)
-      }
       restricted.push([...deny].sort())
-      return () => {}
+      const entry = { deny: new Set(deny), disposed: false }
+      active.push(entry)
+      for (const name of deny) denied.add(name)
+      return () => {
+        entry.disposed = true
+        for (const name of deny) {
+          if (!active.some((r) => !r.disposed && r.deny.has(name))) denied.delete(name)
+        }
+      }
     },
   }
 }
@@ -249,20 +258,20 @@ test('W2 ★ 仍然可用的控制类工具不许被摘（判据是「必然被�
 })
 
 test('W3 ★ 黑名单里存在但当前部署没有的名字不会让 restrict() 抛错', () => {
-  // 上游删除 `toolFilter` 的教训：写死的名字在别的部署里可能不存在，而
-  // `restrict()` 对不存在的名字**抛错**，且它在委派窗口里被调用 —— 抛出来表现为
-  // 「委派功能坏了」，极难反查。所以 deny 必须是「黑名单 ∩ 可见集」。
+  // 新版契约：deny 接受任何名字，未知名字只是无效项，不再抛 unknown global tool。
+  // 这条用例钉住「缺席名字原样下发」这件事本身，以及它不产生告警。
   const roster = FULL_ROSTER.filter((n) => n !== 'subagent_preset' && n !== 'subagent_ptc')
   const surface = makeSurface(roster)
   const ctx = boot(mod)
   const worker = fakeWorker('spawn', 'w3', surface)
   ctx.emit('agent/created', { agent: worker.agent })
 
-  // 没有抛错即通过；再确认摘的正好是「可见的那几个」。
   const deny = surface.restricted.flat()
-  assert(deny.includes('subagent') && deny.includes('subagent_fork'), `应当摘掉可见的那两个，实际 deny=${deny.join(', ')}`)
-  assert(!deny.includes('subagent_ptc'), 'subagent_ptc 不在该部署的可见集里，不该出现在 deny 里 —— 那会抛 unknown global tool')
-  assert(log.warn.length === 0, `不该有告警（这是一次正常收窄），实际：${log.warn.join(' | ')}`)
+  for (const tool of UNUSABLE) {
+    assert(deny.includes(tool), `${tool} 缺席于该部署也应原样进 deny（新版接受未知名字），实际 deny=${deny.join(', ')}`)
+  }
+  assert(deny.length === UNUSABLE.length, `deny 应当恰好是黑名单 ${UNUSABLE.length} 项，实际 ${deny.length}`)
+  assert(log.warn.length === 0, `不该有告警（未知名字不是故障），实际：${log.warn.join(' | ')}`)
 })
 
 test('W4 ★ 不碰 minimal worker（它由白名单负责）', () => {
@@ -324,13 +333,15 @@ test('W7 目录级过滤生效：不可 restrict 的委派工具也从模型看�
   ctx.emit('agent/created', { agent: worker.agent })
   assert(worker.listenerCount('system-prompt/assemble') === 1, '应当恰好注册一个目录过滤器')
 
-  // 前提：它确实没进 deny（进了会让 restrict() 抛 unknown global tool）。
+  // 新版 deny 接受 own-scope 名字：它进 deny 但仍在 getAll 的可见面里，
+  // 只有目录过滤能让模型看到的那份目录少掉它。
   const deny = surface.restricted.flat()
   assert(
-    !deny.includes(PER_AGENT_UNRESTRICTABLE),
-    `${PER_AGENT_UNRESTRICTABLE} 不可 restrict，出现在 deny 里会让 restrict() 抛错`,
+    deny.includes(PER_AGENT_UNRESTRICTABLE),
+    `${PER_AGENT_UNRESTRICTABLE} 应原样进 deny（新版不因 own-scope 抛错）`,
   )
-  assert(deny.length === UNUSABLE.length - 1, `restrict() 应当只摘掉可 restrict 的 ${UNUSABLE.length - 1} 个，实际 ${deny.length}`)
+  assert(surface.getAll().some((t) => t.name === PER_AGENT_UNRESTRICTABLE), 'own-scope 名字写进 deny 后仍应可见')
+  assert(deny.length === UNUSABLE.length, `restrict() 应当摘掉全部 ${UNUSABLE.length} 个，实际 ${deny.length}`)
 
   const outs = await worker.assembleTools({ tools: FULL_ROSTER.map((name) => ({ name })) })
   assert(outs.length === 1, `应当恰好有一个处理器返回结果，实际 ${outs.length}`)
@@ -362,8 +373,8 @@ test('W9 ★ PTC worker 也必须被收窄（初版曾错误地把 PTC 排除在
   //   11:32:53（本模块未生效）：SDK 声明 55 个工具 → 61,081 字符
   //   19:16:41（本模块已生效）：SDK 声明 50 个工具 → 54,778 字符   ← 省 6,303 字符
   //
-  // 机理：SDK 文档由 `sdkSchemas(scope)` 生成，它读 `view(scope).visible`；
-  // `restrict()` 挂在 agent 自己的 layer 上，`chainLayers()` 会读这一层。
+  // 机理：0.3.0-rc.2 的 SDK 由 `PtcToolRegistry.renderSdk(toolStep)` 从该 scope 的
+  // 绑定生成；`restrict()` 挂在 agent 自己的 layer 上，绑定收集时会过滤继承面。
   // 所以 PTC 不是例外 —— 它恰好是**收益最大**的一条（PTC 底噪比全工具面还贵）。
   //
   // 若哪天有人图省事把 `multitask_ptc` 加进「不接管」名单（就像 `multitask_minimal`

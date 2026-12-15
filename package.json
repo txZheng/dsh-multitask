@@ -52,7 +52,7 @@
   },
   "dsh": {
     "engines": {
-      "dsh": ">=0.2.0-rc.1"
+      "dsh": ">=0.3.0-rc.2"
     },
     "bundle": {
       "patch": "./cordis.patch.yml"
@@ -67,8 +67,8 @@
     }
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh": ">=0.2.0-rc.1",
-    "react": "^18.2.0"
+    "@deepseek-ai/dsh": ">=0.3.0-rc.2",
+    "react": "^19.3.1"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh": {

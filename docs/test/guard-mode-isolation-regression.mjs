@@ -32,27 +32,21 @@ const KEEP_CONFIG = ['subagent_ptc', 'subagent_minimal']
 
 const log = { info: [], warn: [], engaged: [], lifted: [] }
 
-/** 一个会「真的变窄」的工具注册表：restrict 之后 schemas() 就少掉那些名字。 */
-function makeSurface(all = FULL, restrictable) {
+/**
+ * 一个按 0.3.0-rc.2 形状实现的工具注册表：`getAll()` 是限制后的可见面，
+ * `restrict({ deny })` 接受任意名字；own-scope 名字写进 deny 后仍可见（scopeLocal）。
+ */
+function makeSurface(all = FULL, scopeLocal = []) {
   const active = []
-  /** 只有显式传入时才模拟 `view()` —— 其余用例保持原有的桩形状（没有 view）。 */
-  const restrictableSet = restrictable === undefined ? undefined : new Set(restrictable)
+  const own = new Set(scopeLocal)
   const surface = {
     engaged: active,
-    schemas() {
+    getAll() {
       const denied = new Set()
       for (const r of active) if (!r.disposed) for (const n of r.deny) denied.add(n)
-      return all.filter((n) => !denied.has(n)).map((name) => ({ name }))
+      return all.filter((n) => !denied.has(n) || own.has(n)).map((name) => ({ name }))
     },
     restrict({ deny }) {
-      // 逐字模拟内核契约：名字不在 `restrictableNames` 里就抛错
-      // （dsh-tools 的 `restrict()`：unknown global tool → throw）。
-      // scope-local 的名字正是这样把整条收窄弄挂的，所以桩必须照抄这条行为。
-      if (restrictableSet !== undefined) {
-        for (const name of deny) {
-          if (!restrictableSet.has(name)) throw new Error(`tools.restrict() names unknown global tool "${name}"`)
-        }
-      }
       const rec = { deny: new Set(deny), disposed: false }
       active.push(rec)
       log.engaged.push([...deny].sort())
@@ -63,10 +57,9 @@ function makeSurface(all = FULL, restrictable) {
     },
     /** 当前实际可见的名字（用来断言「别的模式一个都没少」）。 */
     visible() {
-      return this.schemas().map((s) => s.name)
+      return this.getAll().map((def) => def.name)
     },
   }
-  if (restrictableSet !== undefined) surface.view = () => ({ restrictableNames: restrictableSet })
   return surface
 }
 
@@ -253,28 +246,40 @@ function suite(mod, label) {
     assert(surface.engaged[0].disposed === true, '读不出归属时也应解除先前装上的限制')
   })
 
-  test('T8 自愈路径：归属仍是本 preset 时重算', () => {
+  test('T8 自愈路径：目标未变时零调用，工具集变了才重装', () => {
     const ctx = boot(mod)
-    const surface = makeSurface()
+    const all = [...FULL]
+    const surface = makeSurface(all)
     const agent = makeAgent({ id: 'S8', composed: 'multitask', surface })
     ctx.emit('agent/created', { agent })
-    const first = surface.engaged.length
+    const before = surface.engaged.length
+    assert(before === 1, `先决条件：应已装 1 条限制，实际 ${before}`)
+
+    // 目标没变：一次调用都不发（这正是防止 tools/change 阶乘级扇出的性质）。
     ctx.emit('tools/post-execute', { agent }, null, () => ({ kind: 'accept' }))
-    assert(surface.engaged.length > first, '自愈路径应当重算并重装限制')
-    assert(!surface.visible().includes('read_image'), '重算后 read_image 仍应不可见')
+    assert(surface.engaged.length === before, '目标未变时自愈路径不该重装限制')
+    assert(!surface.visible().includes('read_image'), 'read_image 仍应不可见')
+
+    // 工具集真的新增一个：下一次自愈必须把它补进 deny（release + 重装）。
+    all.push('brand_new_tool')
+    ctx.emit('tools/post-execute', { agent }, null, () => ({ kind: 'accept' }))
+    assert(surface.engaged.length > before, '工具面变化后自愈路径应重装限制')
+    assert(surface.engaged.at(-1).deny.has('brand_new_tool'), '新工具应被补进 deny')
   })
 
-  test('T9 tools/change 广播：遍历在册 agent 做全量重判', () => {
+  test('T9 tools/change 广播：遍历在册 agent 做全量重判（新增工具被补进 deny）', () => {
     const ctx = boot(mod)
-    const surface = makeSurface()
+    const all = [...FULL]
+    const surface = makeSurface(all)
     const agent = makeAgent({ id: 'S9', composed: 'multitask', surface })
     ctx.emit('agent/created', { agent })
     const before = surface.engaged.length
     ctx.emit('tools/change')
-    assert(
-      surface.engaged.length > before || surface.engaged[before - 1].disposed,
-      'tools/change 应触发重判',
-    )
+    assert(surface.engaged.length === before, '工具面没变时 tools/change 不该自打广播重装')
+    all.push('changed_tool')
+    ctx.emit('tools/change')
+    assert(surface.engaged.length > before, 'tools/change 应触发重判并重装')
+    assert(surface.engaged.at(-1).deny.has('changed_tool'), '重判应把新工具补进 deny')
   })
 
   test('T10 装载即注册了切换与工具变化两条广播监听', () => {
@@ -328,34 +333,34 @@ function suite(mod, label) {
     assert(surface.visible().length === FULL.length, `工具面应保持完整，实际 ${surface.visible().length}`)
   })
 
-  test('T14 ★ 可见集里有 scope-local 的名字（不在 restrictableNames 内）：收窄照装，deny 里不含它们', () => {
-    // 实测形态：multitask + 智能体团队同时开启时，这 9 个名字注册在 agent 自己的
-    // scope（own 层）上 —— 它们**可见**，但 `restrict()` 结构上摘不掉，写进 deny
-    // 就会抛错并让整条收窄陪葬（协调者于是仍能用 `write` / `pwsh`）。
+  test('T14 ★ 可见集里有 scope-local 的名字：收窄照装，名字仍可见但必须告警', () => {
+    // 实测形态：multitask + 智能体团队同时开启时，这些名字注册在 agent 自己的
+    // scope（own 层）上 —— 它们**可见**，但 restriction 结构上摘不掉。
+    // 0.3.0-rc.2 的 deny 接受它们（不抛错），所以它们会进 deny；真正的收窄目标
+    // （write / pwsh 等继承面工具）必须照样被摘，否则就是 fail-open。
     const SCOPE_LOCAL = ['spawn_teammate', 'wait_agent', 'team_task_create', 'team_task_update']
     const ctx = boot(mod)
-    const surface = makeSurface([...FULL, ...SCOPE_LOCAL], FULL)
+    const surface = makeSurface([...FULL, ...SCOPE_LOCAL], SCOPE_LOCAL)
     const agent = makeAgent({ id: 'S14', composed: 'multitask', surface })
     ctx.emit('agent/created', { agent })
 
-    // 关键：收窄**必须装上**（不修的话这里会是 0：restrict() 被 scope-local 名字弄抛了）。
+    // 关键：收窄**必须装上**，own-scope 名字不能让整条收窄陪葬。
     assert(surface.engaged.length === 1, `收窄应当装上，实际装了 ${surface.engaged.length} 条`)
 
     const deny = [...surface.engaged[0].deny]
     for (const name of SCOPE_LOCAL) {
-      assert(!deny.includes(name), `deny 里不该出现 scope-local 的 ${name}（restrict() 会因此抛错）`)
+      assert(deny.includes(name), `新版 deny 应接受 scope-local 的 ${name}（不会抛错）`)
     }
     for (const must of ['write', 'pwsh', 'edit', 'web_search']) {
       assert(deny.includes(must), `真正的收窄目标 ${must} 仍应被摘`)
       assert(!surface.visible().includes(must), `${must} 应对协调者不可见`)
     }
-    // 摘不掉的那些按内核契约「scoped registrations remain visible」—— 它们仍在，
+    // 摘不掉的那些按内核契约「the scope's own registrations stay visible」仍在，
     // 但必须留下一条日志说明为什么，否则无从排查。
     for (const name of SCOPE_LOCAL) assert(surface.visible().includes(name), `${name} 摘不掉，应仍然可见`)
-    assert(
-      log.warn.some((m) => m.includes('scope-local')),
-      '应当留下一条说明「这些名字是 scope-local、未被摘除」的告警',
-    )
+    const warns = log.warn.filter((m) => m.includes('scope-local'))
+    assert(warns.length === 1, `应恰好一条 scope-local 告警，实际 ${warns.length}：${warns.join(' | ')}`)
+    for (const name of SCOPE_LOCAL) assert(warns[0].includes(name), `告警里应点名 ${name}`)
   })
 }
 

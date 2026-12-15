@@ -31,15 +31,14 @@
  * ── 为什么黑名单在这里是安全的（与 `toolFilter` 被删的那个坑无关）──────────
  *
  * 上游删除 `toolFilter` 的教训是：写死的名字在**别的部署**里可能不存在，而
- * `restrict()` 对不存在的名字会**抛错**，且它是在委派窗口里被调用的 —— 抛出来表现为
- * 「委派功能坏了」，极难反查。
+ * **旧版** `restrict()` 对不存在的名字会抛错。DSH 0.3.0-rc.2 改了契约：
+ * `deny` 接受尚无任何来源提供的名字（`dsh-tools/src/index.ts:267,283-295`，
+ * `lib/types/contracts.d.ts:478-479`），只对 `run_code`、空 filter 和未 scoped 的
+ * ctx 抛错。所以黑名单可以原样下发；没装委派工具的部署只是多一条无效 deny，
+ * 功能上仍是空操作，**不需要改这个文件**。
  *
- * 所以本模块**不直接下发这张黑名单**，而是先读该 scope 实际可见的工具名，再求交：
- *
- *     deny = 黑名单 ∩ 可见集
- *
- * 于是每个名字都必然合法，`restrict()` 不会抛错。没装委派工具的部署、或以后换了
- * 工具名的部署，本模块自动变成空操作，**不需要改这个文件**。
+ * 这同时修好了 PTC：`ctx.tools.getAll(agent)` 在 PTC 根下只列 `run_code`，
+ * 无法用它求交；直接下发黑名单则两条呈现路径都覆盖。
  *
  * ── 失败取向：静默降级（与 minimal-guard 相反）──────────────────────────────
  *
@@ -74,9 +73,12 @@
  *   今天 19:16:41 的 PTC worker（本模块已生效）：SDK 声明 **50** 个工具 → 54,778 字符
  *
  * 两侧唯一差异就是那 5 个委派工具（其余 roster 完全相同），差额 **6,303 字符**。
- * 也就是说 PTC 的 SDK 文档是 `sdkSchemas(scope)` 的纯函数，而 `sdkSchemas` 读
- * `view(scope).visible`；`restrict()` 把限制挂在该 agent 自己的 layer 上，
- * `chainLayers()` 会读它 —— 链路是通的，省下来的比例约等于工具数占比。
+ * 也就是说 PTC 的 SDK 文档由该 scope 可见的工具决定：`PtcToolRegistry.renderSdk(toolStep)`
+ * 从 `bindings(toolStep.agent)` 生成声明，而 root 的绑定来自 `ctx.tools` 为每个 scope
+ * 收集的注册项（`dsh-tool-registry-ptc/src/index.ts:78-81,119-145,187-192`）。
+ * `restrict()` 把限制挂在该 agent 自己的 layer 上，继承面在收集时会被过滤 ——
+ * 链路仍然通，省下来的比例约等于工具数占比。旧的 `sdkSchemas()` 已在 0.3.0-rc.2
+ * 移除（`dsh-tools/lib/types/index.d.ts` 全量 grep 无命中）。
  *
  * 这反而是本模块**收益最大**的一条路径：PTC 的底噪（61,081 字符）比全工具面
  * worker（52,639）还贵，其中 6,303/61,081 ≈ **10.3%** 是这 5 个用不上的工具。
@@ -191,74 +193,6 @@ function providerOf(agent) {
 }
 
 /**
- * 读一个 agent scope 当前**可见**的工具名。
- *
- * 与 `minimal-guard.mjs` 的同名函数同款容错：先试 agent 自己的 scoped 视图，
- * 再退回全局注册表；`schemas` 与 `sdkSchemas` 都试。
- *
- * @param ctx - 插件上下文（用来兜底取全局 tools 服务）。
- * @param agent - 目标 agent。
- * @returns 可见工具名数组；读不到时返回空数组。
- */
-function visibleToolNames(ctx, agent) {
-  const candidates = []
-  const scoped = agent?.ctx?.tools
-  if (scoped !== undefined && scoped !== null) candidates.push(scoped)
-  try {
-    const registry = ctx.get('tools')
-    if (registry !== undefined && registry !== null) candidates.push(registry)
-  } catch {
-    // 取不到全局注册表不算致命，继续试 scoped 视图。
-  }
-
-  for (const tools of candidates) {
-    for (const method of ['schemas', 'sdkSchemas']) {
-      if (typeof tools?.[method] !== 'function') continue
-      try {
-        const schemas = tools[method](agent)
-        if (!Array.isArray(schemas)) continue
-        const names = []
-        for (const schema of schemas) {
-          const toolName = schema?.name
-          if (typeof toolName !== 'string' || toolName === '') continue
-          names.push(toolName)
-        }
-        if (names.length > 0) return names
-      } catch {
-        // 换下一个方法/来源。
-      }
-    }
-  }
-  return []
-}
-
-/**
- * 读该 scope 里**可以被 restrict 的**工具名集合。
- *
- * ⚠️ 这个名字集合与「可见集」不是一回事：`dsh-tools` 的 `view()` 只把**继承面**
- * 的名字放进 `restrictableNames`，而注册在该 agent **自己 scope** 上的名字只进
- * `visible` —— 写进 deny 会抛 `unknown global tool`。
- *
- * 读不到（该方法不存在或抛错）时返回 `undefined`，调用方据此**退回不看这个约束**
- * （而不是当作空集，那会把所有名字都判成不可 restrict，等于什么都不摘）。
- *
- * @param tools - agent 的 scoped tools 服务。
- * @param agent - 目标 agent。
- * @returns 可 restrict 的名字集合；读不到时为 `undefined`。
- */
-function restrictableNameSet(tools, agent) {
-  if (typeof tools?.view !== 'function') return undefined
-  try {
-    const view = tools.view(agent)
-    const names = view?.restrictableNames
-    if (names === undefined || names === null || typeof names[Symbol.iterator] !== 'function') return undefined
-    return new Set(names)
-  } catch {
-    return undefined
-  }
-}
-
-/**
  * 装载 worker 守卫：把「调用必被拒」的委派工具从 worker 的目录里摘掉。
  *
  * @param ctx - preset scope 的插件上下文。
@@ -312,9 +246,14 @@ export function apply(ctx, config) {
   /**
    * 目录级过滤：把黑名单里的名字从**本次请求的工具目录**里滤掉。
    *
-   * 为什么需要它，与 `minimal-guard.mjs` 同一个结构性理由：`restrict()` 只认继承面，
-   * 任何按 agent 单独安装的工具都够不到。这里多一层 Directory 过滤是**兜底**，
-   * 而且它改的正是喂给请求的那一份 `assembly.tools`。
+   * 为什么需要它：restriction 只作用于继承面，任何按 agent 单独安装的工具都够不到。
+   * 这里多一层目录过滤是**兜底**，改的是喂给请求的那一份 `assembly.tools`。
+   *
+   * ⚠️ 0.3.0-rc.2 边界：`system-prompt/assemble` 的载荷是 `PromptPresentation`
+   * （sections/contexts/variables），工具由 provider 持有、不参与瀑布
+   * （`dsh-system-prompt/lib/types/index.d.ts:16-32,129-161`）。本层在新版宿主上是
+   * no-op；保留它是为了兼容仍暴露 `assembled.tools` 的旧宿主与测试桩，
+   * 真正的收窄由上面的 `restrict({ deny })` 承担。
    *
    * @param agent - 目标 worker。
    * @returns 是否挂上。
@@ -365,34 +304,11 @@ export function apply(ctx, config) {
       return
     }
 
-    const visible = visibleToolNames(ctx, agent)
-    if (visible.length === 0) {
-      warnOnce(
-        'no-visible-surface',
-        'no tool schemas were readable for a worker scope, so the unusable delegation tools were left in ' +
-          'its catalog. Nothing is lost functionally. [WORKER-GUARD-SKIPPED reason=no-visible-surface]',
-      )
-      return
-    }
-
-    // ── 关键：deny = 黑名单 ∩ 可见集 ──
-    // 只摘「确实在他面前」的那几个，所以名单里永远不会出现当前部署不存在的名字，
-    // `restrict()` 也就不会抛错（那正是上游删除 `toolFilter` 时踩的坑）。
-    const restrictable = restrictableNameSet(tools, agent)
-    const deny = []
-    const seen = new Set()
-    const hiddenByCatalogOnly = []
-    for (const toolName of visible) {
-      if (seen.has(toolName)) continue
-      seen.add(toolName)
-      if (!denyList.has(toolName)) continue
-      if (TRANSPORT_NAMES.includes(toolName)) continue
-      if (restrictable !== undefined && !restrictable.has(toolName)) {
-        hiddenByCatalogOnly.push(toolName)
-        continue
-      }
-      deny.push(toolName)
-    }
+    // ── 关键：deny = 黑名单 − 传输名（新版直接下发，不再求交可见集）──
+    // 0.3.0-rc.2 的 deny 接受任何名字，包括当前部署不存在的；这正是写死黑名单
+    // 又不会抛错的前提。PTC 根下 getAll() 只有 run_code，求交会漏掉全部委派工具，
+    // 所以这里必须直接下发。
+    const deny = [...denyList].filter((name) => !TRANSPORT_NAMES.includes(name))
 
     // 目录级过滤必须**先**装：restrict() 够不到的那一类只能靠它。
     const catalogEngaged = engageCatalogFilter(agent)
@@ -421,8 +337,7 @@ export function apply(ctx, config) {
     handled.add(agent)
     if (withheld > 0 || catalogEngaged) {
       ctx.logger?.info?.(
-        `dsh-multitask: worker delegation tools withheld — ${withheld} via restrict()${catalogEngaged ? ' + catalog filter' : ''}: ${[...deny].sort().join(', ')}` +
-          `${hiddenByCatalogOnly.length > 0 ? ` (catalog-only: ${hiddenByCatalogOnly.sort().join(', ')})` : ''}`,
+        `dsh-multitask: worker delegation tools withheld — ${withheld} via restrict()${catalogEngaged ? ' + catalog filter' : ''}: ${[...deny].sort().join(', ')}`,
       )
     }
   }

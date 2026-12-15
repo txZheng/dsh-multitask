@@ -22,35 +22,27 @@
  * 也就是说，协调者的 agent scope 与子代理的 agent scope **都直接挂在同一个
  * `generation.key` 下 —— 二者是兄弟，不是父子**。
  *
- * 而 `dsh-tools` 的 `view(scope)` 只沿 `chainLayers(scope)`（该 scope 自己的祖先链）
- * 逐层判定可见性：
- *
- *     if (layers.every((layer) => layer.admits(name))) visible.set(name, definition);
- *
- * 本模块把限制装在**协调者自己的 agent layer** 上。这个 layer 不在子代理的祖先链里，
- * 所以子代理完全不受影响，仍然从 `generation.key` 层继承完整工具集。
+ * 而 `dsh-tools` 的 `restrict()` 把限制记在**调用方自己的 scope layer** 上；继承链上的
+ * `admits()` 逐层过滤继承来的工具。本模块把限制装在**协调者自己的 agent layer** 上，
+ * 这个 layer 不在子代理的祖先链里，所以子代理完全不受影响，仍然从 `generation.key`
+ * 层继承完整工具集。
  *
  * 这恰好是我们要的：主对话窄、worker 宽。
  *
  * ── 为什么按「补集」下发，而不是写死黑名单 ──────────────────────────────────
  *
- * `tools.restrict()` 对**不存在的工具名会抛错**（见 dsh-tools 的 `restrict()`：
- * 它会拿 `restrictableNames` 校验每个名字）。所以不能预先写死一张黑名单 ——
- * 宿主 roster 一变，那张表就报错。
- *
- * 本模块反过来做：读该 scope **当前可见**的全部工具名，`deny = 可见集 − 保留集`。
- * 于是：
- *   - 名单里的每个名字都必然存在（它就是刚读出来的），`restrict()` 不会抛错；
+ * 本模块读该 scope **当前可见**的全部工具名（`tools.getAll(agent)` 的 `definition.name`），
+ * `deny = 可见集 − 保留集`：
  *   - 宿主以后新增任何工具，默认对协调者关闭 —— **无需改这个文件**；
  *   - 需要维护的只是那张**小的保留集**。
+ *   - DSH 0.3.0-rc.2 的 `restrict({ deny })` 明确**接受尚无任何来源提供的名字**，
+ *     也不校验 deny 是否继承面（`dsh-tools/src/index.ts:273-295`），所以名单陈旧不会抛错。
  *
- * 这与同生态里的 `dsh-liangshen` preset 的 `tool-catalog.mjs` 是同一个手法。
- *
- * ⚠️ 但「可见」不等于「可摘」：`restrict()` 只认 `restrictableNames`（继承面），
- * 而注册在该 agent **自己 scope** 上的名字（own 层：团队工具的 `spawn_teammate` /
- * `team_task_*` 等）只进可见集。这类名字一旦写进 deny，`restrict()` 会抛错并让
- * **整条收窄失效**（fail open）—— 所以下发前必须再用 `restrictableNames` 过一遍，
- * 把摘不掉的扣下来（见 `sync()`）。
+ * ⚠️ 但「可见」不等于「可摘」：restriction 只作用于**继承面**，注册在该 agent
+ * **自己 scope** 上的名字（own 层：团队工具的 `spawn_teammate` / `team_task_*` 等）
+ * 写进 deny 也不会消失（`dsh-tools/lib/types/index.d.ts:113-123`）。新版这不会抛错、
+ * 不会让整条收窄陪葬，但那几个名字仍然可见，所以装完后再读一次可见面，
+ * 把「deny 了却还在」的名字记一条 scope-local 告警（见 `sync()`）。
  *
  * ── 时机为什么必须在组装瀑布之外 ────────────────────────────────────────────
  *
@@ -247,10 +239,15 @@ function isDelegatedChild(agent) {
 /**
  * 读一个 agent scope 当前**可见**的工具名。
  *
- * 先试 agent 自己的 scoped 视图，再退回全局注册表 —— 与 `dsh-liangshen` 的
- * `tool-catalog.mjs` 同款容错写法：某些测试桩只提供 `sdkSchemas`。
+ * DSH 0.3.0-rc.2 的唯一公开面是 `tools.getAll(scope)`（`dsh-tools/lib/types/index.d.ts:169`）：
+ * 它列出该 scope 所选根注册表的条目（native 根 = 该 scope 可见的注册项，
+ * PTC 根只有 `run_code`）。旧的 `schemas()` / `sdkSchemas()` / `view()` 已移除，
+ * 升级指南明确 `schemas()` 与 `definitions()` 没有替代方法
+ * （`docs/upgrade-guide/v0.2.3-alpha.2/tool-registry-roots/guide.zh.md:28`）。
  *
- * 会滤掉 `run_code`：它是 PTC 呈现模式的保留传输名，`restrict()` 明确拒绝它。
+ * 先试 agent 自己的 scoped 服务，再退回全局注册表，兼容只提供其中一个的测试桩。
+ * 滤掉 `run_code`：`restrict()` 拒绝它（`dsh-tools/src/index.ts:287-289`），
+ * 它是 PTC 的保留传输名，不是可收窄工具。
  *
  * @param ctx - 插件上下文（用来兜底取全局 tools 服务）。
  * @param agent - 目标 agent。
@@ -268,56 +265,23 @@ function visibleToolNames(ctx, agent) {
   }
 
   for (const tools of candidates) {
-    for (const method of ['schemas', 'sdkSchemas']) {
-      if (typeof tools?.[method] !== 'function') continue
-      try {
-        const schemas = tools[method](agent)
-        if (!Array.isArray(schemas)) continue
-        const names = []
-        for (const schema of schemas) {
-          const toolName = schema?.name
-          if (typeof toolName !== 'string' || toolName === '') continue
-          if (toolName === 'run_code') continue
-          names.push(toolName)
-        }
-        if (names.length > 0) return names
-      } catch {
-        // 换下一个来源；读不到不是致命错误。
+    if (typeof tools?.getAll !== 'function') continue
+    try {
+      const definitions = tools.getAll(agent)
+      if (!Array.isArray(definitions)) continue
+      const names = []
+      for (const definition of definitions) {
+        const toolName = definition?.name
+        if (typeof toolName !== 'string' || toolName === '') continue
+        if (toolName === 'run_code') continue
+        names.push(toolName)
       }
+      if (names.length > 0) return names
+    } catch {
+      // 换下一个来源；读不到不是致命错误。
     }
   }
   return []
-}
-
-/**
- * 读该 scope 里**可以被 restrict 的**工具名集合。
- *
- * ⚠️ 这个名字集合与「可见集」不是一回事：`dsh-tools` 的 `view()` 只把**继承面**
- * 的名字放进 `restrictableNames`，而注册在该 agent **自己 scope** 上的名字只进
- * `visible` —— 写进 deny 会抛 `unknown global tool`。
- *
- * 读不到（该方法不存在或抛错）时返回 `undefined`，调用方据此**退回不看这个约束**
- * （而不是当作空集，那会把所有名字都判成不可 restrict，等于什么都不摘）。
- *
- * ⚠️ 本函数与 `worker-guard.mjs` 里的同名实现**必须逐字一致**，改一处必须改另一处。
- * 两个文件各留一份而不是互相 import，是遵守本仓库的「零 import」约定
- * （相对 import 不继承入口的 `?v=N` query，会让改文本后取回旧模块 —— 见
- * `subagent-mode.mjs` 里那条同样的说明）。
- *
- * @param tools - agent 的 scoped tools 服务。
- * @param agent - 目标 agent。
- * @returns 可 restrict 的名字集合；读不到时为 `undefined`。
- */
-function restrictableNameSet(tools, agent) {
-  if (typeof tools?.view !== 'function') return undefined
-  try {
-    const view = tools.view(agent)
-    const names = view?.restrictableNames
-    if (names === undefined || names === null || typeof names[Symbol.iterator] !== 'function') return undefined
-    return new Set(names)
-  } catch {
-    return undefined
-  }
 }
 
 /** 规范化一个 preset id：只接受非空字符串。 */
@@ -482,10 +446,10 @@ export function apply(ctx, config) {
   }
 
   /**
-   * 装一条协调者限制 —— 快路与慢路共用的**唯一出口**。
+   * 装一条协调者限制 —— 所有路径共用的**唯一出口**。
    *
-   * 抽出来是为了让两条路径的失败语义完全一致（catch 后不写 live/tracked，保持
-   * fail-open：这一轮没装上，下一个窗口还会重试）。
+   * 抽出来是为了让失败语义只有一个（catch 后不写 live/tracked，保持 fail-open：
+   * 这一轮没装上，下一个窗口还会重试）。
    *
    * @param agent - 目标 agent。
    * @param tools - 该 agent 的 scoped tools 服务。
@@ -507,9 +471,8 @@ export function apply(ctx, config) {
       )
       return true
     } catch (error) {
-      // `restrict()` 会在名字未知时抛错。走到这里说明「可见集 − 保留集」里混进了
-      // 注册表**刚**撤掉的名字 —— 这是 roster 竞态，不是正常状态 —— 必须报出来
-      // （仍然宽松回退，不拦会话）。
+      // 0.3.0-rc.2 的 deny 接受未知名字，不再因 roster 竞态抛错；仍会抛的情形是
+      // 未 scoped 的 ctx、空 filter 或名字叫 run_code —— 都是真实故障，必须报出来。
       warn(`engaging the coordinator restriction failed: ${error instanceof Error ? error.message : String(error)} — this session keeps the full roster`)
       return false
     }
@@ -525,9 +488,10 @@ export function apply(ctx, config) {
   /**
    * 重算并装上一个协调者的限制。
    *
-   * 先卸再读再装，是**故意**的：`schemas()` 返回的是**已经过限制**的可见面，
-   * 如果不先卸掉旧的限制，下一次重算就只看得到上次留下的那个缝，
-   * 新注册的工具永远补不进 deny 集。
+   * `getAll(agent)` 返回的是**已经过限制**的可见面：已摘掉的继承工具不在其中。
+   * 所以把它与「已装 deny」并起来才能还原安装前的全集，据此探测新注册的工具 ——
+   * 不必先 release（release/dispose 会同步 emit `tools/change`，N 个在册会话会放大成
+   * 阶乘级重算）。目标没变时一次调用都不发，从源头掐断广播。
    *
    * @param agent - 目标 agent。
    */
@@ -546,11 +510,6 @@ export function apply(ctx, config) {
     // 等等，都不该让一条**装错了对象**的限制继续留着。
     const owner = ownerPresetId(ctx, agent, warn)
     if (owner !== presetId) {
-      // 三种情形都**卸掉**，而不是「不动」：
-      //   · 属于别的模式 —— 收窄别的模式的工具面正是本轮要修的缺陷；
-      //   · `undefined`（没加入任何 preset，或推定如此）—— 本模式管不着它；
-      //   · 认不出来 —— 宁可这一轮少收窄一次（下一个窗口会重试），
-      //     也不能把别的模式削掉。削错了**没有任何日志**，比漏装难查得多。
       const lifted = release(agent)
       if (lifted) {
         ctx.logger?.info?.(
@@ -560,110 +519,61 @@ export function apply(ctx, config) {
       return
     }
 
-    // ── 快路：目标与已装的一致时，一次调用都不发 ──────────────────────────────
-    //
-    // `view().restrictableNames` 由**继承面的全部名字**在 `admits()` 过滤**之前**填满
-    // （宿主 dsh-tools/lib/index.js:3066-3070），所以
-    //     restrictableNames ∩ (¬keep ∪ extraDeny)
-    // 与「先 release 再读 schemas()」算出来的 deny **逐字等价**，却完全不需要 release。
-    //
-    // 为什么必须这么做：`release()`（dispose）与 `restrict()` 都会同步 emit
-    // `tools/change`，而 `tools/change` 的处理是「遍历全部在册会话重算」。
-    // 每装一次限制就自打两次广播，于是放大成阶乘级 —— 重算闸门只能封顶，
-    // 只有「目标没变就零调用」才能从源头掐断。
     const scoped = agent?.ctx?.tools
-    const restrictableAll = restrictableNameSet(scoped, agent)
-    if (restrictableAll !== undefined && restrictableAll.size > 0) {
-      const target = []
-      for (const name of restrictableAll) {
-        // `run_code` 是保留传输名：`restrict()` 拒绝它，且它本来就不在
-        // `restrictableNames` 里，这里只是防御。
-        if (name === 'run_code') continue
-        if (extraDeny.has(name) || !keep.has(name)) target.push(name)
-      }
-      // 与慢路同款留痕，但判据必须与慢路**逐字对齐**：只报我们**本想摘却摘不掉**
-      // 的名字 —— 即「不在 `restrictableNames` 里」（结构上摘不掉）**且**「本来就
-      // 落在我们要 deny 的范围里」（¬keep ∪ extraDeny）。
-      //
-      // 少掉第二个条件就会造假警：注册在 agent 自己 scope 上的 keep 类工具
-      // （`file_info`、团队工具 `send_message` / `list_agents`）本来就要留着，
-      // 把它们报成「scope-local、摘不掉」会误导取证 —— 日志在喊，实际什么事都没有。
-      // 这里用可见面反推，代价只是一次 schemas()，不产生任何 emit。
-      const unpickable = visibleToolNames(ctx, agent).filter(
-        (name) => !restrictableAll.has(name) && (extraDeny.has(name) || !keep.has(name)),
-      )
-      if (unpickable.length > 0) {
-        warn(`these tool(s) are registered in this agent's own scope (scope-local), so tools.restrict() structurally cannot remove them and they stay visible: ${[...unpickable].sort().join(', ')}`)
-      }
-      if (target.length === 0) {
-        // 目标为空 = 这个 scope 不该被收窄：必须卸净（否则残留的过滤会跟着
-        // scope key 复用到下一个 agent 上）。
-        release(agent)
-        return
-      }
-      const installed = live.get(agent)
-      if (installed !== undefined && sameDeny(installed.deny, target)) {
-        // 只补账，不做任何会 emit 的动作。
-        const key = keyOf(agent)
-        if (key !== undefined && !tracked.has(key)) tracked.set(key, agent)
-        return
-      }
-      if (typeof scoped?.restrict !== 'function') {
-        warn('the agent scope exposes no tools.restrict(); the shock absorber cannot be engaged and this session keeps the full roster')
-        return
-      }
-      release(agent)
-      install(agent, scoped, target)
-      return
-    }
-
-    // ── 慢路：读不到 `view().restrictableNames`（旧宿主 / 测试桩）──────────────
-    // 下面的逻辑与本补丁之前**逐字相同**，只把尾段的安装换成 `install()`。
-    release(agent)
-
-    const visible = visibleToolNames(ctx, agent)
-    if (visible.length === 0) {
-      // 读不到工具面时**不能**装一条空限制 —— 那会静默地「什么都没限制」，
-      // 让模式看起来生效了而实际漏风。留待下一个窗口重试。
+    const installed = live.get(agent)
+    const current = visibleToolNames(ctx, agent)
+    if (current.length === 0 && installed === undefined) {
+      // 读不到工具面时装一条空限制等于「什么都没限制」却声称生效 —— 不装，下一窗口重试。
+      // PTC 根注册表下 getAll() 只有 run_code，也会走这里：协调者默认走 native 根，
+      // 若宿主改选 PTC 根则本模块不收窄（需实机确认，见交付报告的未决项）。
       warn('no tool schemas were readable for a coordinator scope; the shock absorber is NOT engaged for this session yet (will retry on the next tool call)')
       return
     }
 
-    const deny = visible.filter((toolName) => extraDeny.has(toolName) || !keep.has(toolName))
-    if (deny.length === 0) return
+    // 还原安装前的全集：当前可见 ∪ 已装 deny。scope-local 的名字在 deny 后仍可见，
+    // 并在 current 里，Set 去重即可，不会多算。
+    const universe = new Set([...current, ...(installed?.deny ?? [])])
+    const target = []
+    for (const name of universe) {
+      // 保留传输名：restrict() 明确拒绝 run_code（dsh-tools/src/index.ts:287-289）。
+      if (name === 'run_code') continue
+      if (extraDeny.has(name) || !keep.has(name)) target.push(name)
+    }
 
-    const tools = agent?.ctx?.tools
-    if (tools === undefined || typeof tools.restrict !== 'function') {
+    // 目标为空 = 这个 scope 不该被收窄：必须卸净（否则残留的过滤会跟着 scope key
+    // 复用到下一个 agent 上）。
+    if (target.length === 0) {
+      release(agent)
+      return
+    }
+
+    // ── 目标未变：零调用，只补账 ──────────────────────────────────────────────
+    if (installed !== undefined && sameDeny(installed.deny, target)) {
+      const key = keyOf(agent)
+      if (key !== undefined && !tracked.has(key)) tracked.set(key, agent)
+      // 只报「本想摘却仍在可见面里」的名字 —— keep 类工具本来就要留着，不能造假警。
+      const unpickable = target.filter((name) => current.includes(name))
+      if (unpickable.length > 0) warnScopeLocal(unpickable)
+      return
+    }
+
+    if (typeof scoped?.restrict !== 'function') {
       warn('the agent scope exposes no tools.restrict(); the shock absorber cannot be engaged and this session keeps the full roster')
       return
     }
 
-    // ── 剔掉「结构上摘不掉」的名字（本轮修复的缺陷）───────────────────────────
-    //
-    // `restrict()` 只接受**继承面**的名字（`restrictableNames`）。注册在该 agent
-    // **自己 scope** 上的名字（own 层 —— 例如团队工具的 `send_message` / `list_agents`）
-    // 以及保留传输名 `run_code` 都不在其中，一旦出现在 deny 里，`restrict()` 会直接
-    // 抛 `names unknown global tool`，于是 catch 分支让**整条收窄不生效**（fail open）：
-    // 会话看着是 Multitask，`write` / `pwsh` 却全都在。
-    //
-    // 这一类的正确处置是**扣下不发**：它们结构上就摘不掉，与其让整条收窄陪葬，
-    // 不如把能摘的摘掉、再留一条日志说明哪些名字没摘（否则「为什么它还看得见」
-    // 在日志里无从查起）。
-    //
-    // 读不到 `restrictableNames`（没有 view / 字段不存在 / 抛错）时**不筛**：那属于
-    // 「读不到事实」，不是「摘不掉」，按现状语义原样下发，也不额外告警。
-    const restrictable = restrictableNameSet(tools, agent)
-    // `undefined`（读不到 restrictableNames）时退回现状语义：两个分支都直接沿用 deny。
-    const unpickable = restrictable === undefined ? [] : deny.filter((toolName) => !restrictable.has(toolName))
-    const withheld = restrictable === undefined ? deny : deny.filter((toolName) => restrictable.has(toolName))
-    if (unpickable.length > 0) {
-      // warnOnce 拿整条消息做去重键；被扣下的名字集合在同一次会话里是稳定的，
-      // 所以这行实际上只会出现一次（换了名字集合才再报一条）。
-      warn(`these tool(s) are registered in this agent's own scope (scope-local), so tools.restrict() structurally cannot remove them and they stay visible: ${[...unpickable].sort().join(', ')}`)
-    }
-    if (withheld.length === 0) return
+    // 目标真的变了才 release + install：这两步都会 emit tools/change。
+    release(agent)
+    if (!install(agent, scoped, target)) return
+    // 新版 restrict 接受任意 deny 名字，不再抛 unknown；own scope 的名字仍摘不掉。
+    const after = visibleToolNames(ctx, agent)
+    const unpickable = target.filter((name) => after.includes(name))
+    if (unpickable.length > 0) warnScopeLocal(unpickable)
+  }
 
-    install(agent, tools, withheld)
+  /** scope-local（摘不掉却仍可见）的名字只报一次，warnOnce 以整条消息去重。 */
+  const warnScopeLocal = (names) => {
+    warn(`these tool(s) are registered in this agent's own scope (scope-local), so tools.restrict() structurally cannot remove them and they stay visible: ${[...names].sort().join(', ')}`)
   }
 
   /**
